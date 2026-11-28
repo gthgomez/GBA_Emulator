@@ -6,6 +6,15 @@ CODEX.md, and similar) are prohibited here; do not create or consult them. Neste
 instruction files are also prohibited. Factual and architectural context lives in
 `docs/PROJECT_CONTEXT.md` and is task data, not policy.
 
+## Project memory
+
+For project intent or handoff context, look up `gba-emulator` in the
+Engineering Knowledge System Project Registry and open its Start Here record
+when you have owner-authorized access, or use owner-provided portable context.
+Continue with repository guidance when neither is available. Verify current
+status against source and verification evidence.
+Return material findings and their evidence as a proposed handoff.
+
 ## What This Is
 
 A portable Game Boy Advance emulator core written in C++17 (ARM7TDMI CPU, memory bus,
