@@ -569,20 +569,37 @@ $headers = Get-ChildItem -LiteralPath (Join-Path $repoRoot "include"), (Join-Pat
   Sort-Object FullName
 $trackedInputs = @($sourceUnits) + @($headers.FullName) + @($PSCommandPath, $compiler)
 $fingerprint = Get-TextSha256 -Text ((Get-FileHash -LiteralPath $trackedInputs).Hash -join " ")
-$runnerPath = Join-Path $buildDir "mgba-runner-$fingerprint.exe"
-if (-not (Test-Path -LiteralPath $runnerPath -PathType Leaf)) {
-  $temporaryRunner = Join-Path $buildDir "mgba-runner-$invocationId.exe"
-  try {
-    & $compiler -std=c++17 -O2 -Wall -Wextra -Werror -I (Join-Path $repoRoot "include") @sourceUnits -o $temporaryRunner
+$cacheDirectory = Join-Path $buildDir "mgba-runner-$fingerprint"
+$runnerPath = Join-Path $cacheDirectory "runner.exe"
+$digestPath = Join-Path $cacheDirectory "runner.sha256"
+$runnerDigest = $null
+if ((Test-Path -LiteralPath $runnerPath -PathType Leaf) -and
+    (Test-Path -LiteralPath $digestPath -PathType Leaf)) {
+  $actual = (Get-FileHash -LiteralPath $runnerPath).Hash
+  if ((Get-Content -LiteralPath $digestPath -Raw).Trim() -ceq $actual) {
+    $runnerDigest = $actual
+  }
+}
+if (-not $runnerDigest) {
+  $compiled = Join-Path $buildDir "mgba-runner-$invocationId"
+  New-Item -ItemType Directory -Path $compiled | Out-Null
+  $runnerPath = Join-Path $compiled "runner.exe"
+  & $compiler -std=c++17 -O2 -Wall -Wextra -Werror -I (Join-Path $repoRoot "include") @sourceUnits -o $runnerPath
+  $afterCompile = Get-TextSha256 -Text ((Get-FileHash -LiteralPath $trackedInputs).Hash -join " ")
+  if ($afterCompile -cne $fingerprint) {
+    throw "mGBA runner source inputs changed during compilation"
+  }
+  $runnerDigest = (Get-FileHash -LiteralPath $runnerPath).Hash
+  Set-Content -LiteralPath (Join-Path $compiled "runner.sha256") -Value $runnerDigest
+  if (-not (Test-Path -LiteralPath $cacheDirectory)) {
     try {
-      [IO.File]::Move($temporaryRunner, $runnerPath)
+      [IO.Directory]::Move($compiled, $cacheDirectory)
+      $runnerPath = Join-Path $cacheDirectory "runner.exe"
     } catch [IO.IOException] {
-      if (-not (Test-Path -LiteralPath $runnerPath -PathType Leaf)) { throw }
+      if (-not (Test-Path -LiteralPath $cacheDirectory -PathType Container)) { throw }
     }
-  } finally {
-    if (Test-Path -LiteralPath $temporaryRunner -PathType Leaf) {
-      Remove-Item -LiteralPath $temporaryRunner
-    }
+  } else {
+    Write-Warning "Existing mGBA runner cache could not be verified. Using a fresh build."
   }
 }
 
@@ -625,7 +642,8 @@ $header = @(
   "suite_test: video_probe=$VideoProbe",
   "suite_test: until_output=$UntilOutput",
   "suite_test: suite_sha256=$suiteHash",
-  "suite_test: runner_inputs_sha256=$fingerprint"
+  "suite_test: runner_inputs_sha256=$fingerprint",
+  "suite_test: runner_sha256=$runnerDigest"
 )
 
 $header | Tee-Object -FilePath $resultPath
@@ -1667,6 +1685,7 @@ $result = [ordered]@{
   rom_path = $suitePath
   suite_sha256 = $suiteHash
   runner_inputs_sha256 = $fingerprint
+  runner_sha256 = $runnerDigest
   text_result_path = $resultPath
   json_result_path = $jsonPath
   max_steps = $MaxSteps

@@ -52,6 +52,9 @@ function New-Snapshot {
         scanline_forced_blank_scanlines = 0
         scanline_first_captured = 0
         scanline_last_captured = 159
+        scanline_bg_pixels = 19200
+        scanline_bitmap_pixels = 38400
+        scanline_obj_pixels = 45
     }
 }
 
@@ -151,6 +154,10 @@ Assert-GateFails $sameView "basic-mode-3-actual" "same guest view twice"
 $sameRoutine = New-Result
 $sameRoutine.diagnostics.basic_mode_3_oracle.expected.entry_pc = "0x800a624"
 Assert-GateFails $sameRoutine "basic-mode-3-actual" "same guest routine twice"
+$blank = New-Result
+$blank.diagnostics.basic_mode_3_oracle.actual.scanline_bitmap_pixels = 0
+$blank.diagnostics.basic_mode_3_oracle.expected.scanline_bg_pixels = 0
+Assert-GateFails $blank "basic-mode-3-actual" "matching backdrop without test pixels"
 
 try {
     & (Join-Path $PSScriptRoot "../tools/run-mgba-suite.ps1") -Suite video `

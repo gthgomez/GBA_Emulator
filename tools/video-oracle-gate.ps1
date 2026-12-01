@@ -133,6 +133,15 @@ function Get-VideoOracleScanlineSnapshotFailure {
             return "video oracle $Label $metric=$($Snapshot.$metric), expected 0"
         }
     }
+    $pixels = switch -Regex ($Snapshot.probe) {
+        '^basic-mode-[34]-actual$' { "scanline_bitmap_pixels"; break }
+        '^degenerate-obj-actual$' { "scanline_obj_pixels"; break }
+        default { "scanline_bg_pixels" }
+    }
+    $count = 0L
+    if (-not [long]::TryParse([string]$Snapshot.$pixels, [ref]$count) -or $count -le 0) {
+        return "video oracle $Label timed capture has no qualifying $pixels"
+    }
     return $null
 }
 
