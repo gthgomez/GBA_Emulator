@@ -563,11 +563,11 @@ $sourceUnits = @(
   "src\core\wait_state_control.cpp"
   "tools\mgba-suite-runner.cpp"
 ) | ForEach-Object { Join-Path $repoRoot $_ }
-$compiler = (Get-Command g++ -CommandType Application -ErrorAction Stop).Source
+$compiler = (Get-Command g++ -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 $headers = Get-ChildItem -LiteralPath (Join-Path $repoRoot "include"), (Join-Path $repoRoot "src") -Recurse -File |
   Where-Object { $_.Extension -in @(".h", ".hpp", ".hh", ".hxx") } |
   Sort-Object FullName
-$trackedInputs = @($sourceUnits) + @($headers.FullName) + @($PSCommandPath, $compiler)
+[string[]]$trackedInputs = @($sourceUnits) + @($headers.FullName) + @($PSCommandPath, $compiler)
 $fingerprint = Get-TextSha256 -Text ((Get-FileHash -LiteralPath $trackedInputs).Hash -join " ")
 $cacheDirectory = Join-Path $buildDir "mgba-runner-$fingerprint"
 $runnerPath = Join-Path $cacheDirectory "runner.exe"
