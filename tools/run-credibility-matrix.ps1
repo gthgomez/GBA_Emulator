@@ -27,6 +27,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $PSNativeCommandUseErrorActionPreference = $true
+. (Join-Path $PSScriptRoot "video-oracle-gate.ps1")
 
 $repoRoot = Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")
 if ([string]::IsNullOrWhiteSpace($OutputDir)) {
@@ -105,159 +106,6 @@ function Get-ObjectField {
     return $null
   }
   return $property.Value
-}
-
-function Test-ZeroMetric {
-  param([object]$Value)
-
-  return $null -ne $Value -and [int64]$Value -eq 0
-}
-
-function Test-VideoProbeSnapshot {
-  param([object]$Snapshot)
-
-  return $null -eq (Get-VideoProbeSnapshotFailure -Snapshot $Snapshot -Label "probe")
-}
-
-function Get-VideoProbeSnapshotFailure {
-  param(
-    [object]$Snapshot,
-    [string]$Label
-  )
-
-  if ($null -eq $Snapshot) {
-    return "video oracle $Label probe missing"
-  }
-  if ($Snapshot.status -ne "probe_reached") {
-    return "video oracle $Label probe status=$($Snapshot.status), expected probe_reached"
-  }
-  if ($Snapshot.runner_stop_reason -ne "video_probe") {
-    return "video oracle $Label probe runner_stop_reason=$($Snapshot.runner_stop_reason), expected video_probe"
-  }
-  if ($null -eq $Snapshot.runner_exit_code -or [int]$Snapshot.runner_exit_code -ne 0) {
-    return "video oracle $Label probe runner_exit_code=$($Snapshot.runner_exit_code), expected 0"
-  }
-  if (-not (Test-ZeroMetric -Value $Snapshot.unsupported_steps)) {
-    return "video oracle $Label probe unsupported_steps=$($Snapshot.unsupported_steps), expected 0"
-  }
-  if (-not (Test-ZeroMetric -Value $Snapshot.fetch_failures)) {
-    return "video oracle $Label probe fetch_failures=$($Snapshot.fetch_failures), expected 0"
-  }
-  if ([string]::IsNullOrWhiteSpace($Snapshot.frame_hash)) {
-    return "video oracle $Label probe frame_hash missing"
-  }
-  return $null
-}
-
-function Get-VideoScanlineSnapshotFailure {
-  param(
-    [object]$Snapshot,
-    [string]$Label
-  )
-
-  $probeFailure = Get-VideoProbeSnapshotFailure -Snapshot $Snapshot -Label $Label
-  if ($probeFailure) {
-    return $probeFailure
-  }
-  if ($Snapshot.scanline_capture_active -ne "true") {
-    return "video oracle $Label scanline_capture_active=$($Snapshot.scanline_capture_active), expected true"
-  }
-  if ($Snapshot.scanline_capture_complete -ne "true") {
-    return "video oracle $Label scanline_capture_complete=$($Snapshot.scanline_capture_complete), expected true"
-  }
-  if ([string]::IsNullOrWhiteSpace($Snapshot.scanline_frame_hash) -or
-      $Snapshot.scanline_frame_hash -eq "0") {
-    return "video oracle $Label scanline_frame_hash missing"
-  }
-  if ([int64]$Snapshot.scanline_captured_scanlines -ne 160) {
-    return "video oracle $Label scanline_captured_scanlines=$($Snapshot.scanline_captured_scanlines), expected 160"
-  }
-  if ([int64]$Snapshot.scanline_supported_scanlines -ne 160) {
-    return "video oracle $Label scanline_supported_scanlines=$($Snapshot.scanline_supported_scanlines), expected 160"
-  }
-  if (-not (Test-ZeroMetric -Value $Snapshot.scanline_unsupported_scanlines)) {
-    return "video oracle $Label scanline_unsupported_scanlines=$($Snapshot.scanline_unsupported_scanlines), expected 0"
-  }
-  return $null
-}
-
-function Get-VideoOracleFailure {
-  param(
-    [object]$SuiteResult,
-    [object]$EvidenceTarget
-  )
-
-  if ($null -eq $SuiteResult) {
-    return "missing suite result"
-  }
-  $runner = $SuiteResult.runner
-  if ($null -eq $runner) {
-    return "missing runner result"
-  }
-  if ($null -eq $runner.runner_exit_code -or [int]$runner.runner_exit_code -ne 0) {
-    return "video oracle runner_exit_code=$($runner.runner_exit_code), expected 0"
-  }
-  if ($runner.runner_stop_reason -ne "video_probe") {
-    return "video oracle runner_stop_reason=$($runner.runner_stop_reason), expected video_probe"
-  }
-  if (-not (Test-ZeroMetric -Value $runner.unsupported_steps)) {
-    return "video oracle unsupported_steps=$($runner.unsupported_steps), expected 0"
-  }
-  if (-not (Test-ZeroMetric -Value $runner.fetch_failures)) {
-    return "video oracle fetch_failures=$($runner.fetch_failures), expected 0"
-  }
-
-  $visualEvidence = $SuiteResult.diagnostics.visual_interactive_evidence
-  if ($null -eq $visualEvidence -or -not [bool]$visualEvidence.reached) {
-    return "video oracle diagnostics.visual_interactive_evidence.reached=$($visualEvidence.reached), expected true"
-  }
-  if ([string]::IsNullOrWhiteSpace($visualEvidence.frame_hash)) {
-    return "video oracle diagnostics.visual_interactive_evidence.frame_hash missing"
-  }
-
-  $oracle = Get-ObjectField -Object $SuiteResult.diagnostics -Name $EvidenceTarget.oracle_field
-  if ($null -eq $oracle) {
-    return "video oracle missing diagnostics.$($EvidenceTarget.oracle_field)"
-  }
-  if ($oracle.frame_hash_comparison -ne "match") {
-    return "video oracle diagnostics.$($EvidenceTarget.oracle_field).frame_hash_comparison=$($oracle.frame_hash_comparison), expected match"
-  }
-  if ($EvidenceTarget.require_scanline_capture) {
-    if ($oracle.scanline_frame_hash_comparison -ne "match") {
-      return "video oracle diagnostics.$($EvidenceTarget.oracle_field).scanline_frame_hash_comparison=$($oracle.scanline_frame_hash_comparison), expected match"
-    }
-    $actualScanlineFailure = Get-VideoScanlineSnapshotFailure -Snapshot $oracle.actual -Label "actual"
-    if ($actualScanlineFailure) {
-      return $actualScanlineFailure
-    }
-    $expectedScanlineFailure = Get-VideoScanlineSnapshotFailure -Snapshot $oracle.expected -Label "expected"
-    if ($expectedScanlineFailure) {
-      return $expectedScanlineFailure
-    }
-  }
-  $actualFailure = Get-VideoProbeSnapshotFailure -Snapshot $oracle.actual -Label "actual"
-  if ($actualFailure) {
-    return $actualFailure
-  }
-  $expectedFailure = Get-VideoProbeSnapshotFailure -Snapshot $oracle.expected -Label "expected"
-  if ($expectedFailure) {
-    return $expectedFailure
-  }
-
-  return $null
-}
-
-function ConvertTo-VideoOracleMatrixStatus {
-  param(
-    [object]$SuiteResult,
-    [object]$EvidenceTarget
-  )
-
-  $failure = Get-VideoOracleFailure -SuiteResult $SuiteResult -EvidenceTarget $EvidenceTarget
-  if ($null -eq $failure) {
-    return "GREEN"
-  }
-  return "RED"
 }
 
 $expectedSuiteNames = @{
@@ -411,18 +259,6 @@ function Add-MarkdownTableRow {
   $Lines.Add("| ``$Target`` | $safeSource | $Status | ``$PassTotal`` | $safeFailure | $safeCategories | ``$Artifact`` |")
 }
 
-function Get-SuiteJsonResultPath {
-  param([object[]]$OutputLines)
-
-  foreach ($line in $OutputLines) {
-    $text = [string]$line
-    if ($text -match '^suite_test:\s+json_result_path=(.+)$') {
-      return $Matches[1].Trim()
-    }
-  }
-  return $null
-}
-
 $suiteRows = New-Object System.Collections.Generic.List[object]
 $suiteScript = Join-Path $PSScriptRoot "run-mgba-suite.ps1"
 foreach ($suite in $Suites) {
@@ -444,7 +280,7 @@ foreach ($suite in $Suites) {
   }
 
   $suiteResult = $null
-  $suiteJsonPath = Get-SuiteJsonResultPath -OutputLines $suiteOutput
+  $suiteJsonPath = Get-MgbaJsonResultPath -OutputLines $suiteOutput
   if (-not [string]::IsNullOrWhiteSpace($suiteJsonPath) -and
       (Test-Path -LiteralPath $suiteJsonPath -PathType Leaf)) {
     $suiteResult = Get-Content -Raw -LiteralPath $suiteJsonPath | ConvertFrom-Json
@@ -459,16 +295,13 @@ foreach ($suite in $Suites) {
   } else {
     ""
   }
+  $videoOracleFailure = if ($evidenceTarget.kind -eq "video_oracle_alias" -and -not $suiteError) {
+    Get-VideoOracleFailure -SuiteResult $suiteResult -Probe $evidenceTarget.video_probe
+  }
   $status = if ($evidenceTarget.kind -eq "video_suite_automation") {
-    $summaryPath = Join-Path $repoRoot "build\test-results\video-suite-all-latest.json"
-    if (Test-Path -LiteralPath $summaryPath -PathType Leaf) {
-      $videoSummary = Get-Content -Raw -LiteralPath $summaryPath | ConvertFrom-Json
-      if ($videoSummary.status -eq "GREEN" -and $videoSummary.pass -eq $videoSummary.total) { "GREEN" } else { "RED" }
-    } else {
-      "RED"
-    }
+    if ($suiteResult.status -eq "GREEN" -and $suiteResult.pass -eq 7 -and $suiteResult.total -eq 7) { "GREEN" } else { "RED" }
   } elseif ($evidenceTarget.kind -eq "video_oracle_alias") {
-    ConvertTo-VideoOracleMatrixStatus -SuiteResult $suiteResult -EvidenceTarget $evidenceTarget
+    if ($videoOracleFailure) { "RED" } else { "GREEN" }
   } else {
     ConvertTo-MatrixStatus -SuiteResult $suiteResult -ExpectedSuiteName $expectedSuiteName
   }
@@ -482,24 +315,13 @@ foreach ($suite in $Suites) {
     $parsed -and -not [string]::IsNullOrWhiteSpace($expectedSuiteName) -and
     $parsed.suite -ne $expectedSuiteName
   $passTotal = if ($evidenceTarget.kind -eq "video_suite_automation") {
-    $summaryPath = Join-Path $repoRoot "build\test-results\video-suite-all-latest.json"
-    if (Test-Path -LiteralPath $summaryPath -PathType Leaf) {
-      $videoSummary = Get-Content -Raw -LiteralPath $summaryPath | ConvertFrom-Json
-      "$($videoSummary.pass)/$($videoSummary.total)"
-    } else {
-      "0/7"
-    }
+    if ($suiteResult) { "$($suiteResult.pass)/$($suiteResult.total)" } else { "" }
   } elseif ($evidenceTarget.kind -eq "video_oracle_alias") {
     "video_probe"
   } elseif ($parsed -and $null -ne $parsed.pass -and $null -ne $parsed.total) {
     "$($parsed.pass)/$($parsed.total)"
   } else {
     ""
-  }
-  $videoOracleFailure = if ($evidenceTarget.kind -eq "video_oracle_alias" -and -not $suiteError) {
-    Get-VideoOracleFailure -SuiteResult $suiteResult -EvidenceTarget $evidenceTarget
-  } else {
-    $null
   }
   $videoOracle = if ($evidenceTarget.kind -eq "video_oracle_alias" -and $suiteResult) {
     Get-ObjectField -Object $suiteResult.diagnostics -Name $evidenceTarget.oracle_field
@@ -542,14 +364,16 @@ foreach ($suite in $Suites) {
     expected_suite = $expectedSuiteName
     parsed_suite = if ($parsed) { $parsed.suite } else { $null }
     pass_total = $passTotal
-    pass = if ($parsed) { $parsed.pass } else { $null }
-    total = if ($parsed) { $parsed.total } else { $null }
+    pass = if ($parsed) { $parsed.pass } elseif ($evidenceTarget.kind -eq "video_suite_automation") { $suiteResult.pass } else { $null }
+    total = if ($parsed) { $parsed.total } elseif ($evidenceTarget.kind -eq "video_suite_automation") { $suiteResult.total } else { $null }
     first_failure = if ($suiteError) {
       $suiteError
     } elseif ($videoOracleFailure) {
       $videoOracleFailure
     } elseif ($suiteMismatch) {
       "Selected '$($parsed.suite)' but expected '$expectedSuiteName'"
+    } elseif ($evidenceTarget.kind -eq "video_suite_automation" -and $suiteResult) {
+      $suiteResult.failures | Select-Object -First 1
     } elseif ($evidenceTarget.kind -eq "video_oracle_alias") {
       $null
     } elseif ($parsed) {
@@ -584,7 +408,7 @@ foreach ($suite in $Suites) {
     video_scanline_frame_hash = if ($videoEvidence) { $videoEvidence.scanline_frame_hash } else { $null }
     video_scanline_captured_scanlines = if ($videoEvidence) { $videoEvidence.scanline_captured_scanlines } else { $null }
     video_scanline_capture_complete = if ($videoEvidence) { $videoEvidence.scanline_capture_complete } else { $null }
-    artifact = if ($suiteResult) { $suiteResult.json_result_path } elseif ($suiteJsonPath) { $suiteJsonPath } else { $null }
+    artifact = $suiteJsonPath
   })
 }
 
