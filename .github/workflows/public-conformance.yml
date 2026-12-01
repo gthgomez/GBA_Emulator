@@ -1,0 +1,57 @@
+name: Public GBA hardware conformance
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/public-conformance.yml
+
+permissions:
+  contents: read
+
+jobs:
+  conformance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: mgba-emu/suite
+          ref: aac98dca785eaec3932af217aa658275737a8ed8
+          path: external/test-suites/mgba-suite
+          persist-credentials: false
+      - name: Build the pinned public ROM from source
+        run: |
+          output="$GITHUB_WORKSPACE/build/test-suite-build/mgba-suite"
+          mkdir -p "$output"
+          git -C external/test-suites/mgba-suite archive HEAD | tar -x -C "$output"
+          docker run --rm --network none -v "$output:/work" -w /work \
+            devkitpro/devkitarm@sha256:4debd5b33cf4361a557b6bf3be5ff823804868125ce1429912f1a4e773e7ac5d \
+            make -j2
+          sha256sum "$output/suite.gba"
+      - name: Numeric hardware suites
+        shell: pwsh
+        run: ./tools/run-mgba-suite.ps1 -Suite all -TraceFirstFailure -FailOnRed
+      - name: Reject one-step video evidence
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $output = @(pwsh -NoProfile -File ./tools/run-video-suite-all.ps1 -MaxSteps 1)
+          $exitCode = $LASTEXITCODE
+          $output | Write-Output
+          if ($exitCode -ne 1 -or $output -notcontains "run-video-suite-all: RED (0/7)") {
+              throw "One-step video control did not complete with RED 0/7"
+          }
+      - name: Timed video comparisons
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: ./tools/run-video-suite-all.ps1 -FailOnRed
+      - name: Preserve public suite results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: public-conformance-${{ github.sha }}
+          path: build/test-results/

@@ -20,6 +20,15 @@ historical results and branch discussions.
   re-render. The replacement identifies the guest test callback from the suite
   ROM and checks the guest's actual/expected navigation marker while collecting
   all 160 scanlines. Earlier green summaries require requalification.
+- The resulting timed gate reported **3/7** on the retained fixture. Basic
+  Mode 3, Basic Mode 4, and degenerate OBJ matched. Both layer-toggle cases,
+  OAM update delay, and window offscreen reset reached their separate guest
+  routines and returned different timed frame hashes. These differences remain
+  open. The one-step control returned **0/7**.
+- Windows consumes the runtime source list in `cmake/GbaCoreSources.cmake`.
+  The Android host uses it when building against this revision. The desktop build adds its three local
+  verification sources. The public conformance workflow builds the pinned MIT
+  fixture and publishes textual results for numeric and timed video checks.
 
 ## 2026-11-19 rerun
 
