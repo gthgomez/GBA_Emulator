@@ -42,6 +42,7 @@ class PpuTiming {
     std::uint16_t line_cycle = 0;
     std::uint16_t dispstat_control = 0;
     std::array<std::uint16_t, 0x2BU> lcd_control{};
+    std::uint8_t vertical_window_mask = 0;
   };
 
   PpuTiming();
@@ -53,10 +54,12 @@ class PpuTiming {
       std::uint32_t address) const;
   [[nodiscard]] bool write_lcd_control(std::uint32_t address, std::uint16_t value);
   [[nodiscard]] PpuRenderControl render_control() const;
+  [[nodiscard]] PpuRenderControl scanline_render_control() const;
   PpuTickEvents tick(std::uint32_t cycles, InterruptController& interrupts);
 
   [[nodiscard]] State save_state() const;
   [[nodiscard]] bool load_state(const State& state);
+  void restore_legacy_vertical_windows();
 
   [[nodiscard]] std::uint16_t dispstat() const;
   [[nodiscard]] std::uint16_t vcount() const;
@@ -77,7 +80,9 @@ class PpuTiming {
   std::uint16_t line_cycle_;
   std::uint16_t dispstat_control_;
   std::array<std::uint16_t, 0x2BU> lcd_control_;
+  std::uint8_t vertical_window_mask_;
 
+  void clock_vertical_windows();
   void enter_hblank(InterruptController& interrupts, PpuTickEvents& events);
   void enter_next_line(InterruptController& interrupts, PpuTickEvents& events);
 };

@@ -73,20 +73,16 @@ constexpr std::uint16_t kColorMask = 0x7FFF;
   return false;
 }
 
-[[nodiscard]] bool inside_window_rect(std::uint16_t horizontal,
-                                      std::uint16_t vertical, std::uint16_t x,
-                                      std::uint16_t y) {
-  const std::uint8_t x1 = static_cast<std::uint8_t>((horizontal >> 8) & 0xFFU);
-  const std::uint8_t x2 = static_cast<std::uint8_t>(horizontal & 0xFFU);
-  const std::uint8_t y1 = static_cast<std::uint8_t>((vertical >> 8) & 0xFFU);
-  const std::uint8_t y2 = static_cast<std::uint8_t>(vertical & 0xFFU);
-  const bool x_inside = x1 <= x2 ? x >= x1 && x < x2 : x >= x1 || x < x2;
-  const bool y_inside = y1 <= y2 ? y >= y1 && y < y2 : y >= y1 || y < y2;
-  return x_inside && y_inside;
+[[nodiscard]] bool inside_window_axis(std::uint16_t edges, std::uint16_t position) {
+  const auto start = static_cast<std::uint8_t>(edges >> 8U);
+  const auto end = static_cast<std::uint8_t>(edges);
+  return start <= end ? position >= start && position < end
+                      : position >= start || position < end;
 }
 
 [[nodiscard]] std::uint16_t window_layer_mask(const PpuRenderControl& control,
-                                              std::uint16_t x, std::uint16_t y,
+                                              std::uint16_t x,
+                                              bool win0_on_line, bool win1_on_line,
                                               bool obj_window_hit) {
   const bool win0_on = (control.dispcnt & kWin0Enable) != 0;
   const bool win1_on = (control.dispcnt & kWin1Enable) != 0;
@@ -98,10 +94,10 @@ constexpr std::uint16_t kColorMask = 0x7FFF;
     // real-game output (issue #15).
     return kWindowLayerMask;
   }
-  if (win0_on && inside_window_rect(control.win0h, control.win0v, x, y)) {
+  if (win0_on && win0_on_line && inside_window_axis(control.win0h, x)) {
     return static_cast<std::uint16_t>(control.winin & kWindowLayerMask);
   }
-  if (win1_on && inside_window_rect(control.win1h, control.win1v, x, y)) {
+  if (win1_on && win1_on_line && inside_window_axis(control.win1h, x)) {
     return static_cast<std::uint16_t>((control.winin >> 8) & kWindowLayerMask);
   }
   if (obj_window_on && obj_window_hit) {
@@ -406,10 +402,14 @@ PpuRenderStats PpuRenderer::render_scanline(const MemoryBus& memory,
   const auto eva = std::min(16U, control.bldalpha & 0x1FU);
   const auto evb = std::min(16U, (control.bldalpha >> 8) & 0x1FU);
   const auto evy = std::min(16U, control.bldy & 0x1FU);
+  const bool win0_on_line = control.vertical_window_mask
+      ? (*control.vertical_window_mask & 1U) != 0 : inside_window_axis(control.win0v, scanline);
+  const bool win1_on_line = control.vertical_window_mask
+      ? (*control.vertical_window_mask & 2U) != 0 : inside_window_axis(control.win1v, scanline);
   for (std::uint16_t x = 0; x < kScreenWidth; ++x) {
     const bool obj_window_hit = obj_window_row[x];
     const std::uint16_t layer_mask =
-        window_layer_mask(control, x, scanline, obj_window_hit);
+        window_layer_mask(control, x, win0_on_line, win1_on_line, obj_window_hit);
     if (layer_mask == 0) {
       ++window_masked_pixels;
     }

@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 
 namespace gba::core {
 
@@ -30,6 +31,9 @@ struct PpuRenderControl {
   std::array<std::uint32_t, 4> bg_reference_x{};
   std::array<std::uint32_t, 4> bg_reference_y{};
   std::uint16_t mosaic = 0;
+  // Timed scanlines supply the vertical comparator state. Static diagnostic
+  // renders have only the register rectangle.
+  std::optional<std::uint8_t> vertical_window_mask{};
 };
 
 struct PpuRenderStats {

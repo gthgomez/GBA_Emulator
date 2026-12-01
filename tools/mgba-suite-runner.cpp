@@ -599,7 +599,7 @@ class VideoScanlineCapture {
     }
     constexpr std::uint16_t kForcedBlank = 0x0080U;
     constexpr std::uint16_t kModeMask = 0x0007U;
-    const auto control = session_->ppu().render_control();
+    const auto control = session_->ppu().scanline_render_control();
     if (line == 0) {
       capturing_ = true;
       evidence_ = {};

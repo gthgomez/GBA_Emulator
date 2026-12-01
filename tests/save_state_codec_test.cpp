@@ -58,6 +58,7 @@ void wave_integrity_test() {
   // Golden hash from the v4 encoder for this nonzero two-bank wave fixture.
   for (const unsigned version : {3U, 4U}) {
     auto legacy = encoded;
+    legacy.pop_back(); // The vertical window latch was added in v7.
     legacy.resize(legacy.size() - 4); // Pending-work count was added in v6.
     legacy[4] = version;
     constexpr std::uint64_t legacy_hash = 839431053314699171ULL;
@@ -71,17 +72,46 @@ void wave_integrity_test() {
   }
   auto version5 = encoded;
   version5[4] = 5;
-  version5.resize(version5.size() - 4);
+  version5.resize(version5.size() - 5);
   expect(SaveStateCodec::decode_into(*target, version5).status ==
              SaveStateDecodeStatus::ok,
          "v5 full-word hash snapshot remains readable");
   expect(target->state_hash() == source->state_hash(),
          "v5 state migrates without pending work");
+  auto version6 = encoded;
+  version6[4] = 6;
+  version6.pop_back();
+  expect(SaveStateCodec::decode_into(*target, version6).status ==
+             SaveStateDecodeStatus::ok,
+         "v6 snapshot remains readable");
+  expect(target->state_hash() == source->state_hash(), "v6 state without windows is unchanged");
+}
+
+void window_latch_test() {
+  using namespace gba::core;
+  auto source = std::make_unique<CoreSession>();
+  auto target = std::make_unique<CoreSession>();
+  expect(source->ppu().write_lcd_control(0x04000046, 0x50E4), "set a window with unreachable bottom");
+  source->ppu().tick(PpuTiming::kCyclesPerFrame, source->interrupts());
+  expect(source->ppu().scanline_render_control().vertical_window_mask == 2,
+         "the still-active window carries into the next frame");
+  const auto blob = SaveStateCodec::encode(*source);
+  expect(SaveStateCodec::decode_into(*target, blob).status == SaveStateDecodeStatus::ok,
+         "active windows survive a new snapshot");
+  expect(target->state_hash() == source->state_hash(), "restored window latch is in machine hash");
+  expect(target->ppu().scanline_render_control().vertical_window_mask == 2,
+         "restore retains the active window before reaching its start again");
+  auto damaged = blob;
+  damaged.back() ^= 1;
+  expect(SaveStateCodec::decode_into(*target, damaged).status == SaveStateDecodeStatus::state_hash_mismatch,
+         "window latch corruption is detected before changing the target");
+  expect(target->state_hash() == source->state_hash(), "a bad latch leaves the target untouched");
 }
 }  // namespace
 
 int main() {
   wave_integrity_test();
+  window_latch_test();
   using gba::core::Arm7tdmi;
   using gba::core::CoreRunStopReason;
   using gba::core::CoreSession;

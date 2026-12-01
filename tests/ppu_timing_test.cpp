@@ -78,6 +78,19 @@ int main() {
   expect(render_control.bldy == 0x000F, "render control exposes BLDY");
   ppu.reset();
 
+  expect(ppu.write_lcd_control(0x04000044, 0x50E3), "set WIN0 end at row 227");
+  expect(ppu.write_lcd_control(0x04000046, 0x50E4), "set WIN1 end beyond VCOUNT");
+  ppu.tick(80U * PpuTiming::kCyclesPerLine + PpuTiming::kVisibleCycles - 1, interrupts);
+  expect(ppu.scanline_render_control().vertical_window_mask == 0, "windows wait for the scanline sample");
+  ppu.tick(1, interrupts);
+  expect(ppu.scanline_render_control().vertical_window_mask == 3, "both windows open at their top edge");
+  ppu.tick(147U * PpuTiming::kCyclesPerLine, interrupts);
+  expect(ppu.scanline_render_control().vertical_window_mask == 2, "only the reached bottom edge closes");
+  ppu.tick(PpuTiming::kCyclesPerLine, interrupts);
+  expect(ppu.vcount() == 0 && ppu.scanline_render_control().vertical_window_mask == 2,
+         "frame wrap preserves a window whose bottom cannot be reached");
+  ppu.reset();
+
   ppu.write_dispstat(0xFFFF);
   expect(ppu.vblank_irq_enabled(), "DISPSTAT enables VBlank IRQ bit");
   expect(ppu.hblank_irq_enabled(), "DISPSTAT enables HBlank IRQ bit");

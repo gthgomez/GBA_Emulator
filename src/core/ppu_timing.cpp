@@ -20,6 +20,7 @@ constexpr std::uint32_t kLcdControlStart = 0x04000000;
 constexpr std::uint32_t kLcdControlEnd = 0x04000054;
 constexpr std::uint32_t kDispstatAddress = 0x04000004;
 constexpr std::uint32_t kVcountAddress = 0x04000006;
+constexpr std::array<std::uint32_t, 2> kVerticalWindowRegisters = {0x04000044, 0x04000046};
 
 [[nodiscard]] constexpr bool is_lcd_control_address(std::uint32_t address) {
   if ((address & 0x1U) != 0 || address < kLcdControlStart || address > kLcdControlEnd) {
@@ -94,6 +95,7 @@ void PpuTiming::reset() {
   line_cycle_ = 0;
   dispstat_control_ = 0;
   lcd_control_.fill(0);
+  vertical_window_mask_ = 0;
 }
 
 void PpuTiming::write_dispstat(std::uint16_t value) {
@@ -176,6 +178,25 @@ PpuRenderControl PpuTiming::render_control() const {
   return control;
 }
 
+PpuRenderControl PpuTiming::scanline_render_control() const {
+  PpuRenderControl control = render_control();
+  control.vertical_window_mask = vertical_window_mask_;
+  return control;
+}
+
+void PpuTiming::clock_vertical_windows() {
+  for (std::size_t window = 0; window < kVerticalWindowRegisters.size(); ++window) {
+    const auto edges = lcd_control_[lcd_control_index(kVerticalWindowRegisters[window])];
+    const auto bit = static_cast<std::uint8_t>(1U << window);
+    if (line_ == (edges >> 8U)) {
+      vertical_window_mask_ |= bit;
+    }
+    if (line_ == (edges & 0xFFU)) {
+      vertical_window_mask_ &= static_cast<std::uint8_t>(~bit);
+    }
+  }
+}
+
 PpuTickEvents PpuTiming::tick(std::uint32_t cycles, InterruptController& interrupts) {
   PpuTickEvents events{};
   while (cycles > 0) {
@@ -183,9 +204,13 @@ PpuTickEvents PpuTiming::tick(std::uint32_t cycles, InterruptController& interru
         line_cycle_ < kHblankFlagCycles ? kHblankFlagCycles : kCyclesPerLine;
     const std::uint32_t cycles_to_event = next_event_cycle - line_cycle_;
     const std::uint32_t step = std::min(cycles, cycles_to_event);
+    const bool before_capture = line_cycle_ < kVisibleCycles;
     line_cycle_ = static_cast<std::uint16_t>(line_cycle_ + step);
     cycles -= step;
 
+    if (before_capture && line_cycle_ >= kVisibleCycles) {
+      clock_vertical_windows();
+    }
     if (line_cycle_ == kHblankFlagCycles) {
       enter_hblank(interrupts, events);
     }
@@ -268,6 +293,11 @@ std::uint64_t PpuTiming::state_hash() const {
   for (const std::uint16_t value : lcd_control_) {
     hasher.add_u16(value);
   }
+  // An absent latch in old save states hashes as the inactive latch until
+  // the decoder has validated the legacy payload and seeded its window state.
+  if (vertical_window_mask_ != 0) {
+    hasher.add_u8(vertical_window_mask_);
+  }
   return hasher.value();
 }
 
@@ -277,15 +307,37 @@ PpuTiming::State PpuTiming::save_state() const {
   state.line_cycle = line_cycle_;
   state.dispstat_control = dispstat_control_;
   state.lcd_control = lcd_control_;
+  state.vertical_window_mask = vertical_window_mask_;
   return state;
 }
 
 bool PpuTiming::load_state(const State& state) {
+  if (state.vertical_window_mask > 3) {
+    return false;
+  }
   line_ = state.line;
   line_cycle_ = state.line_cycle;
   dispstat_control_ = state.dispstat_control;
   lcd_control_ = state.lcd_control;
+  vertical_window_mask_ = state.vertical_window_mask;
   return true;
+}
+
+void PpuTiming::restore_legacy_vertical_windows() {
+  // Earlier saves contain the current edges but no history of when they
+  // changed. Seed them from the most recent edge assuming fixed registers.
+  vertical_window_mask_ = 0;
+  const auto last = (line_ + kTotalLines - (line_cycle_ < kVisibleCycles ? 1U : 0U)) % kTotalLines;
+  const auto age = [&](std::uint16_t edge) {
+    return edge < kTotalLines ? (last + kTotalLines - edge) % kTotalLines
+                              : static_cast<unsigned>(kTotalLines);
+  };
+  for (std::size_t window = 0; window < kVerticalWindowRegisters.size(); ++window) {
+    const auto edges = lcd_control_[lcd_control_index(kVerticalWindowRegisters[window])];
+    if (age(edges >> 8U) < age(edges & 0xFFU)) {
+      vertical_window_mask_ |= static_cast<std::uint8_t>(1U << window);
+    }
+  }
 }
 
 void PpuTiming::enter_hblank(InterruptController& interrupts, PpuTickEvents& events) {

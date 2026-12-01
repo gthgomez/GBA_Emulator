@@ -891,6 +891,7 @@ std::vector<std::uint8_t> SaveStateCodec::encode(const CoreSession& session) {
   write_u8(out, static_cast<std::uint8_t>(machine->bios.mode()));
   write_io_state(out, io);
   write_scheduler_state(out, machine->scheduler);
+  write_u8(out, ppu.vertical_window_mask);
   return out;
 }
 
@@ -911,7 +912,7 @@ SaveStateDecodeResult SaveStateCodec::decode_into(
   if (!reader.read_u32(version)) {
     return {SaveStateDecodeStatus::corrupt_payload, version, encoded_hash};
   }
-  if (version != 3 && version != 4 && version != 5 && version != kVersion) {
+  if (version < 3 || version > kVersion) {
     // Includes every pre-v3 layout (e.g. v2 partial snapshots).
     return {SaveStateDecodeStatus::unsupported_version, version, encoded_hash};
   }
@@ -947,7 +948,8 @@ SaveStateDecodeResult SaveStateCodec::decode_into(
       !reader.read_u16(waitcnt) || !reader.read_u8(bios_mode) ||
       bios_mode > static_cast<std::uint8_t>(BiosExecutionMode::hle) ||
       !parse_io_state(reader, io) ||
-      !parse_scheduler_state(reader, scheduler, version) || !reader.at_end()) {
+      !parse_scheduler_state(reader, scheduler, version) ||
+      (version >= 7 && !reader.read_u8(ppu.vertical_window_mask)) || !reader.at_end()) {
     return {SaveStateDecodeStatus::corrupt_payload, version, encoded_hash};
   }
 
@@ -978,6 +980,9 @@ SaveStateDecodeResult SaveStateCodec::decode_into(
   // session provably unmutated.
   if (snapshot_state_hash(*next, version < 5) != encoded_hash) {
     return {SaveStateDecodeStatus::state_hash_mismatch, version, encoded_hash};
+  }
+  if (version < 7) {
+    next->ppu.restore_legacy_vertical_windows();
   }
 
   // Phase 3: single commit. Cannot fail.
