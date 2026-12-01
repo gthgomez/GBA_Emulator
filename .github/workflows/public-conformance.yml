@@ -10,7 +10,8 @@ on:
       - tools/mgba-suite-runner.cpp
       - tools/run-mgba-suite.ps1
       - tools/run-video-suite-all.ps1
-      - tools/video-oracle-gate.psm1
+      - tools/video-oracle-gate.ps1
+      - tests/video_oracle_gate_test.ps1
 
 permissions:
   contents: read
