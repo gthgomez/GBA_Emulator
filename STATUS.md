@@ -31,8 +31,9 @@ Portable Game Boy Advance (GBA) emulator core written in C++17 with mGBA test-su
   the desktop save guards, branch-to-self, and the current HLE and timing regressions.
 - **Public conformance: 11/13 numeric suites pass.** The current source build of the pinned
   fixture reproduced `io-read` 51/130 on baseline `e92389fbe8c1` and reached 130/130 with
-  the Thumb open-bus fix. `misc-edge` is 4/12 and `timing` is 1956/2020. The seven
-  named video oracles pass separately. [Reproduction and remaining failures](docs/open-issues-status.md#2026-11-19-rerun).
+  the Thumb open-bus fix. That run recorded `misc-edge` at 4/12 and `timing` at
+  1956/2020. The current video gate requires two independently reached guest
+  views and a complete timed capture of each. [Reproduction and remaining failures](docs/open-issues-status.md#2026-12-01-integration-checks).
 - **Physical device soak: still failing/blocked.** The 2026-08-14 P1 soak evidence records audible-but-choppy audio (2,787 underruns @ frame 60; 710,778 after restart) and 1.4–2 fps pacing with a full present stall; thermal soak unmeasured. These FAIL records are preserved in `docs/evidence/` and are not superseded.
 - **Commercial-ROM boot smoke: local only (2026-11-18).** Stock Emerald (`BPEE`) boots through title and intro on the rebuilt desktop/headless host. The public test matrix still uses only the legal mGBA suite ROM; no general retail compatibility is claimed. See `docs/evidence/2026-11-18-emerald-boot.md`.
 - **Controlled external beta remains blocked** without target-device soak evidence.

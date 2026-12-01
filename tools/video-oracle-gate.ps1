@@ -31,20 +31,20 @@ function Get-VideoOracleRunFailure {
 }
 
 $script:VideoOracleProbeTargets = @{
-    "basic-mode-3-actual" = @{ oracle_field = "basic_mode_3_oracle"; require_scanline_capture = $false }
-    "basic-mode-3-expected" = @{ oracle_field = "basic_mode_3_oracle"; require_scanline_capture = $false }
-    "basic-mode-4-actual" = @{ oracle_field = "basic_mode_4_oracle"; require_scanline_capture = $false }
-    "basic-mode-4-expected" = @{ oracle_field = "basic_mode_4_oracle"; require_scanline_capture = $false }
-    "degenerate-obj-actual" = @{ oracle_field = "degenerate_obj_oracle"; require_scanline_capture = $false }
-    "degenerate-obj-expected" = @{ oracle_field = "degenerate_obj_oracle"; require_scanline_capture = $false }
-    "layer-toggle-actual" = @{ oracle_field = "layer_toggle_oracle"; require_scanline_capture = $true }
-    "layer-toggle-expected" = @{ oracle_field = "layer_toggle_oracle"; require_scanline_capture = $true }
-    "layer-toggle-2-actual" = @{ oracle_field = "layer_toggle_2_oracle"; require_scanline_capture = $true }
-    "layer-toggle-2-expected" = @{ oracle_field = "layer_toggle_2_oracle"; require_scanline_capture = $true }
-    "oam-update-delay-actual" = @{ oracle_field = "oam_update_delay_oracle"; require_scanline_capture = $true }
-    "oam-update-delay-expected" = @{ oracle_field = "oam_update_delay_oracle"; require_scanline_capture = $true }
-    "window-offscreen-reset-actual" = @{ oracle_field = "window_offscreen_reset_oracle"; require_scanline_capture = $false }
-    "window-offscreen-reset-expected" = @{ oracle_field = "window_offscreen_reset_oracle"; require_scanline_capture = $false }
+    "basic-mode-3-actual" = @{ oracle_field = "basic_mode_3_oracle" }
+    "basic-mode-3-expected" = @{ oracle_field = "basic_mode_3_oracle" }
+    "basic-mode-4-actual" = @{ oracle_field = "basic_mode_4_oracle" }
+    "basic-mode-4-expected" = @{ oracle_field = "basic_mode_4_oracle" }
+    "degenerate-obj-actual" = @{ oracle_field = "degenerate_obj_oracle" }
+    "degenerate-obj-expected" = @{ oracle_field = "degenerate_obj_oracle" }
+    "layer-toggle-actual" = @{ oracle_field = "layer_toggle_oracle" }
+    "layer-toggle-expected" = @{ oracle_field = "layer_toggle_oracle" }
+    "layer-toggle-2-actual" = @{ oracle_field = "layer_toggle_2_oracle" }
+    "layer-toggle-2-expected" = @{ oracle_field = "layer_toggle_2_oracle" }
+    "oam-update-delay-actual" = @{ oracle_field = "oam_update_delay_oracle" }
+    "oam-update-delay-expected" = @{ oracle_field = "oam_update_delay_oracle" }
+    "window-offscreen-reset-actual" = @{ oracle_field = "window_offscreen_reset_oracle" }
+    "window-offscreen-reset-expected" = @{ oracle_field = "window_offscreen_reset_oracle" }
 }
 
 function Test-VideoOracleZeroMetric {
@@ -68,6 +68,10 @@ function Get-VideoOracleSnapshotFailure {
 
     if ($null -eq $Snapshot) {
         return "video oracle $Label snapshot missing"
+    }
+    $tile = if ($Label -eq "actual") { 0x220 } else { 0x200 }
+    if ($Snapshot.entry_pc -notmatch '^0x[89][0-9a-f]{6}$' -or $Snapshot.view_tile -ne $tile) {
+        return "video oracle $Label guest routine or view marker missing"
     }
     if ($Snapshot.status -ne "probe_reached") {
         return "video oracle $Label status=$($Snapshot.status), expected probe_reached"
@@ -109,9 +113,11 @@ function Get-VideoOracleScanlineSnapshotFailure {
     if ($Snapshot.scanline_capture_complete -ne "true") {
         return "video oracle $Label scanline_capture_complete=$($Snapshot.scanline_capture_complete), expected true"
     }
-    if ([string]::IsNullOrWhiteSpace([string]$Snapshot.scanline_frame_hash) -or
-        $Snapshot.scanline_frame_hash -eq "0") {
-        return "video oracle $Label scanline_frame_hash missing"
+    if ($Snapshot.scanline_frame_hash -ne $Snapshot.frame_hash) {
+        return "video oracle $Label frame hash does not match the timed capture"
+    }
+    if ($Snapshot.scanline_first_captured -ne 0 -or $Snapshot.scanline_last_captured -ne 159) {
+        return "video oracle $Label timed capture must span visible scanlines 0 through 159"
     }
     foreach ($metric in @("scanline_captured_scanlines", "scanline_supported_scanlines")) {
         try {
@@ -122,8 +128,10 @@ function Get-VideoOracleScanlineSnapshotFailure {
             return "video oracle $Label $metric=$($Snapshot.$metric), expected 160"
         }
     }
-    if (-not (Test-VideoOracleZeroMetric -Value $Snapshot.scanline_unsupported_scanlines)) {
-        return "video oracle $Label scanline_unsupported_scanlines=$($Snapshot.scanline_unsupported_scanlines), expected 0"
+    foreach ($metric in @("scanline_unsupported_scanlines", "scanline_forced_blank_scanlines")) {
+        if (-not (Test-VideoOracleZeroMetric -Value $Snapshot.$metric)) {
+            return "video oracle $Label $metric=$($Snapshot.$metric), expected 0"
+        }
     }
     return $null
 }
@@ -212,11 +220,11 @@ function Get-VideoOracleFailure {
         return "video oracle diagnostics.$($target.oracle_field).expected.probe=$($oracle.expected.probe), expected $probeBase-expected"
     }
 
-    $actualFailure = Get-VideoOracleSnapshotFailure -Snapshot $oracle.actual -Label "actual"
+    $actualFailure = Get-VideoOracleScanlineSnapshotFailure -Snapshot $oracle.actual -Label "actual"
     if ($actualFailure) {
         return $actualFailure
     }
-    $expectedFailure = Get-VideoOracleSnapshotFailure -Snapshot $oracle.expected -Label "expected"
+    $expectedFailure = Get-VideoOracleScanlineSnapshotFailure -Snapshot $oracle.expected -Label "expected"
     if ($expectedFailure) {
         return $expectedFailure
     }
@@ -233,21 +241,11 @@ function Get-VideoOracleFailure {
         return "video oracle visual frame hash does not match the requested probe snapshot"
     }
 
-    if ($target.require_scanline_capture) {
-        if ($oracle.scanline_frame_hash_comparison -ne "match") {
-            return "video oracle diagnostics.$($target.oracle_field).scanline_frame_hash_comparison=$($oracle.scanline_frame_hash_comparison), expected match"
-        }
-        if ($oracle.actual.scanline_frame_hash -ne $oracle.expected.scanline_frame_hash) {
-            return "video oracle diagnostics.$($target.oracle_field) scanline hashes differ"
-        }
-        $actualScanlineFailure = Get-VideoOracleScanlineSnapshotFailure -Snapshot $oracle.actual -Label "actual"
-        if ($actualScanlineFailure) {
-            return $actualScanlineFailure
-        }
-        $expectedScanlineFailure = Get-VideoOracleScanlineSnapshotFailure -Snapshot $oracle.expected -Label "expected"
-        if ($expectedScanlineFailure) {
-            return $expectedScanlineFailure
-        }
+    if ($oracle.actual.entry_pc -eq $oracle.expected.entry_pc) {
+        return "video oracle actual and expected ran the same guest routine"
+    }
+    if ($oracle.scanline_frame_hash_comparison -ne "match") {
+        return "video oracle timed frame hashes do not match"
     }
     return $null
 }

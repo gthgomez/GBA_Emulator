@@ -14,6 +14,12 @@ historical results and branch discussions.
   below belongs to a different ROM build of the pinned suite source.
 - The strict video runner returned RED 0/7 with `-MaxSteps 1`. The summary and
   individual probe results went into a fresh run directory.
+- Review identified a layer-toggle false pass in the earlier harness. Both
+  captures stopped at step 6,909,637, before the expected-view input, and
+  reported the same machine hash. The old scanline field was a single-state
+  re-render. The replacement identifies the guest test callback from the suite
+  ROM and checks the guest's actual/expected navigation marker while collecting
+  all 160 scanlines. Earlier green summaries require requalification.
 
 ## 2026-11-19 rerun
 
@@ -35,9 +41,9 @@ historical results and branch discussions.
   groups across 16/32-bit transfers, cartridge source/destination combinations,
   and four ARM/Thumb execution modes. Both remaining numeric gaps are open.
 - `memory`, `timers`, `timer-irq`, `shifter`, `carry`, `multiply-long`,
-  `bios-math`, `dma`, `sio-read`, and `sio-timing` pass. The separate video runner
-  reports **7/7** named oracles. The generic `-Suite all` invocation returns a
-  red default video row. Run the dedicated video command for the named probes.
+  `bios-math`, `dma`, `sio-read`, and `sio-timing` pass. The then-current video
+  runner reported **7/7**. The current `-Suite all` invocation covers numeric
+  suites. Run the dedicated video command for the seven named probes.
 
 Rebuild the fixture with `tools/build-mgba-suite.ps1` and run
 `tools/run-mgba-suite.ps1 -Suite io-read` or the named numeric suites. Run

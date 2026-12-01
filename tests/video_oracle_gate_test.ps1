@@ -41,12 +41,17 @@ function New-Snapshot {
         unsupported_steps = 0
         fetch_failures = 0
         frame_hash = $Hash
+        entry_pc = if ($Probe.EndsWith("-actual")) { "0x800a624" } else { "0x800a594" }
+        view_tile = if ($Probe.EndsWith("-actual")) { 0x220 } else { 0x200 }
         scanline_capture_active = "true"
         scanline_capture_complete = "true"
         scanline_frame_hash = $Hash
         scanline_captured_scanlines = 160
         scanline_supported_scanlines = 160
         scanline_unsupported_scanlines = 0
+        scanline_forced_blank_scanlines = 0
+        scanline_first_captured = 0
+        scanline_last_captured = 159
     }
 }
 
@@ -139,5 +144,20 @@ Assert-GateFails $scanlineMismatch "layer-toggle-actual" "scanline hash mismatch
 $incompleteScanlines = New-Result "layer-toggle-actual"
 $incompleteScanlines.diagnostics.layer_toggle_oracle.expected.scanline_capture_complete = "false"
 Assert-GateFails $incompleteScanlines "layer-toggle-actual" "incomplete scanline capture"
+
+$sameView = New-Result
+$sameView.diagnostics.basic_mode_3_oracle.expected.view_tile = 0x220
+Assert-GateFails $sameView "basic-mode-3-actual" "same guest view twice"
+$sameRoutine = New-Result
+$sameRoutine.diagnostics.basic_mode_3_oracle.expected.entry_pc = "0x800a624"
+Assert-GateFails $sameRoutine "basic-mode-3-actual" "same guest routine twice"
+
+try {
+    & (Join-Path $PSScriptRoot "../tools/run-mgba-suite.ps1") -Suite video `
+        -VideoProbe basic-mode-3-actual -UntilOutput VIDEO:BASIC_MODE3_EXPECTED -FailOnRed
+    throw "opposing view override was accepted"
+} catch {
+    if ($_.Exception.Message -notlike "*requires the selected probe's canonical input and stop marker*") { throw }
+}
 
 Write-Output "video_oracle_gate_test: PASS (valid pairs accepted; stale, mismatched and incomplete evidence rejected)"

@@ -207,7 +207,7 @@ std::uint16_t read_io_register(std::uint32_t address, std::size_t entry_offset) 
   expect(session.memory().write16(address, 0xFFFFU), "IO store-first write routes");
 
   session.cpu().set_register(0, address);
-  session.cpu().set_register(1, 0);
+  session.cpu().set_register(1, 0x12345678U);
   session.cpu().set_register(Arm7tdmi::kPc, 0x08000000U +
                                            static_cast<std::uint32_t>(entry_offset));
   expect(session.cpu().set_cpsr(0x00000030U), "Thumb user mode");

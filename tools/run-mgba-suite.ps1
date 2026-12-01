@@ -31,7 +31,6 @@ $resultsDir = if ($ResultsDirectory) {
   Join-Path $buildDir "test-results"
 }
 $invocationId = [guid]::NewGuid().ToString("N")
-$runnerPath = Join-Path $buildDir "mgba-suite-runner-$invocationId.exe"
 $suitePath = Join-Path $buildDir "test-suite-build\mgba-suite\suite.gba"
 $latestJsonPath = Join-Path $resultsDir "mgba-suite-latest.json"
 $docPath = Join-Path $repoRoot "docs\mgba-suite-test-results.md"
@@ -64,8 +63,7 @@ $allSuiteOrder = @(
   "dma",
   "sio-read",
   "sio-timing",
-  "misc-edge",
-  "video"
+  "misc-edge"
 )
 $suiteDefaultMaxSteps = @{
   "menu" = 1000000
@@ -262,8 +260,63 @@ function Resolve-SuiteEvidenceTarget {
   }
 }
 
+function New-SuiteInputScript {
+  param([int]$SuiteIndex)
+
+  if ($SuiteIndex -eq 0) {
+    return "950000:A"
+  }
+
+  $events = New-Object System.Collections.Generic.List[string]
+  $step = 800000
+  # Keep one DOWN pulse per VBlank-scale interval. Shorter pulses can merge
+  # under libgba key-repeat timing and select a neighboring suite.
+  for ($i = 0; $i -lt $SuiteIndex; ++$i) {
+    $events.Add("$($step):DOWN")
+    $events.Add("$($step + 80000):release")
+    $step += 350000
+  }
+  $events.Add("$($step + 80000):A")
+  return ($events -join ',')
+}
+
+
+function New-VideoProbeInputScript {
+  param([object]$ProbeDefinition)
+
+  $events = New-Object System.Collections.Generic.List[string]
+  foreach ($event in ((New-SuiteInputScript -SuiteIndex ([int]$suiteMenuIndices["video"])) -split ",")) {
+    if (-not [string]::IsNullOrWhiteSpace($event)) {
+      $events.Add($event)
+    }
+  }
+  $events.Add("5510000:release")
+  $step = 5850000
+  for ($i = 0; $i -lt [int]$ProbeDefinition.video_index; ++$i) {
+    $events.Add("$($step):DOWN")
+    $events.Add("$($step + 80000):release")
+    $step += 350000
+  }
+  $selectStep = if ([int]$ProbeDefinition.video_index -eq 0) { 6200000 } else { $step }
+  $events.Add("$($selectStep):A")
+  $events.Add("$($selectStep + 80000):release")
+  # The native runner selects the view and hides upstream navigation once
+  # the menu has loaded the requested test.
+  return ($events -join ',')
+}
+
 $evidenceTarget = Resolve-SuiteEvidenceTarget -SuiteName $Suite
 $videoProbeDefinition = if ($Suite -eq "video") { Resolve-VideoProbeDefinition -Probe $VideoProbe } else { $null }
+
+if ($null -ne $videoProbeDefinition) {
+  $probeInput = New-VideoProbeInputScript -ProbeDefinition $videoProbeDefinition
+  if ($TraceSteps -ne 0 -or ($InputScript -and $InputScript -cne $probeInput) -or
+      ($UntilOutput -and $UntilOutput -cne $videoProbeDefinition.until_output)) {
+    throw "Video qualification requires the selected probe's canonical input and stop marker"
+  }
+  $InputScript = $probeInput
+  $UntilOutput = $videoProbeDefinition.until_output
+}
 
 if ($MaxSteps -eq 0) {
   $MaxSteps = [uint32]$suiteDefaultMaxSteps[$Suite]
@@ -491,36 +544,46 @@ if ($Suite -eq "all") {
   return
 }
 
-g++ -std=c++17 -Wall -Wextra -Werror `
-  -I (Join-Path $repoRoot "include") `
-  (Join-Path $repoRoot "src\core\arm7tdmi.cpp") `
-  (Join-Path $repoRoot "src\core\apu.cpp") `
-  (Join-Path $repoRoot "src\core\bios.cpp") `
-  (Join-Path $repoRoot "src\core\core_scheduler.cpp") `
-  (Join-Path $repoRoot "src\core\core_session.cpp") `
-  (Join-Path $repoRoot "src\core\dma_controller.cpp") `
-  (Join-Path $repoRoot "src\core\interrupt_controller.cpp") `
-  (Join-Path $repoRoot "src\core\io_registers.cpp") `
-  (Join-Path $repoRoot "src\core\keypad.cpp") `
-  (Join-Path $repoRoot "src\core\memory_bus.cpp") `
-  (Join-Path $repoRoot "src\core\ppu_background.cpp") `
-  (Join-Path $repoRoot "src\core\ppu_renderer.cpp") `
-  (Join-Path $repoRoot "src\core\ppu_sprites.cpp") `
-  (Join-Path $repoRoot "src\core\ppu_timing.cpp") `
-  (Join-Path $repoRoot "src\core\timers.cpp") `
-  (Join-Path $repoRoot "src\core\wait_state_control.cpp") `
-  (Join-Path $PSScriptRoot "mgba-suite-runner.cpp") `
-  -o $runnerPath
-
-# The runner path is PID-scoped, but a failed compile must still never fall
-# through to a missing/partial executable.
-if ($LASTEXITCODE -ne 0) {
-  Write-Host ""
-  Write-Host "suite_test: FAIL (g++ mgba-suite-runner exited with $LASTEXITCODE)"
-  if ($null -eq $LASTEXITCODE) {
-    exit 1
+$sourceUnits = @(
+  "src\core\arm7tdmi.cpp"
+  "src\core\apu.cpp"
+  "src\core\bios.cpp"
+  "src\core\core_scheduler.cpp"
+  "src\core\core_session.cpp"
+  "src\core\dma_controller.cpp"
+  "src\core\interrupt_controller.cpp"
+  "src\core\io_registers.cpp"
+  "src\core\keypad.cpp"
+  "src\core\memory_bus.cpp"
+  "src\core\ppu_background.cpp"
+  "src\core\ppu_renderer.cpp"
+  "src\core\ppu_sprites.cpp"
+  "src\core\ppu_timing.cpp"
+  "src\core\timers.cpp"
+  "src\core\wait_state_control.cpp"
+  "tools\mgba-suite-runner.cpp"
+) | ForEach-Object { Join-Path $repoRoot $_ }
+$compiler = (Get-Command g++ -CommandType Application -ErrorAction Stop).Source
+$headers = Get-ChildItem -LiteralPath (Join-Path $repoRoot "include"), (Join-Path $repoRoot "src") -Recurse -File |
+  Where-Object { $_.Extension -in @(".h", ".hpp", ".hh", ".hxx") } |
+  Sort-Object FullName
+$trackedInputs = @($sourceUnits) + @($headers.FullName) + @($PSCommandPath, $compiler)
+$fingerprint = Get-TextSha256 -Text ((Get-FileHash -LiteralPath $trackedInputs).Hash -join " ")
+$runnerPath = Join-Path $buildDir "mgba-runner-$fingerprint.exe"
+if (-not (Test-Path -LiteralPath $runnerPath -PathType Leaf)) {
+  $temporaryRunner = Join-Path $buildDir "mgba-runner-$invocationId.exe"
+  try {
+    & $compiler -std=c++17 -O2 -Wall -Wextra -Werror -I (Join-Path $repoRoot "include") @sourceUnits -o $temporaryRunner
+    try {
+      [IO.File]::Move($temporaryRunner, $runnerPath)
+    } catch [IO.IOException] {
+      if (-not (Test-Path -LiteralPath $runnerPath -PathType Leaf)) { throw }
+    }
+  } finally {
+    if (Test-Path -LiteralPath $temporaryRunner -PathType Leaf) {
+      Remove-Item -LiteralPath $temporaryRunner
+    }
   }
-  exit $LASTEXITCODE
 }
 
 $suiteHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $suitePath).Hash
@@ -537,62 +600,12 @@ if ($Suite -eq "all") {
   $targetSuite = $evidenceTarget.upstream_suite
 }
 
-function New-SuiteInputScript {
-  param([int]$SuiteIndex)
-
-  if ($SuiteIndex -eq 0) {
-    return "950000:A"
-  }
-
-  $events = New-Object System.Collections.Generic.List[string]
-  $step = 800000
-  # Keep one DOWN pulse per VBlank-scale interval. Shorter pulses can merge
-  # under libgba key-repeat timing and select a neighboring suite.
-  for ($i = 0; $i -lt $SuiteIndex; ++$i) {
-    $events.Add("$($step):DOWN")
-    $events.Add("$($step + 80000):release")
-    $step += 350000
-  }
-  $events.Add("$($step + 80000):A")
-  return ($events -join ',')
-}
-
-function New-VideoProbeInputScript {
-  param([object]$ProbeDefinition)
-
-  $events = New-Object System.Collections.Generic.List[string]
-  foreach ($event in ((New-SuiteInputScript -SuiteIndex ([int]$suiteMenuIndices["video"])) -split ",")) {
-    if (-not [string]::IsNullOrWhiteSpace($event)) {
-      $events.Add($event)
-    }
-  }
-  $events.Add("5510000:release")
-  $step = 5850000
-  for ($i = 0; $i -lt [int]$ProbeDefinition.video_index; ++$i) {
-    $events.Add("$($step):DOWN")
-    $events.Add("$($step + 80000):release")
-    $step += 350000
-  }
-  $selectStep = if ([int]$ProbeDefinition.video_index -eq 0) { 6200000 } else { $step }
-  $events.Add("$($selectStep):A")
-  $events.Add("$($selectStep + 80000):release")
-  if ($ProbeDefinition.view -eq "expected") {
-    $toggleStep = $selectStep + 550000
-    $events.Add("$($toggleStep):RIGHT")
-    $events.Add("$($toggleStep + 80000):release")
-  }
-  return ($events -join ',')
-}
 
 if ($suiteMenuIndices.Contains($targetSuite) -and [string]::IsNullOrWhiteSpace($InputScript)) {
-  $InputScript = if ($Suite -eq "video") {
-    New-VideoProbeInputScript -ProbeDefinition $videoProbeDefinition
-  } else {
-    New-SuiteInputScript -SuiteIndex ([int]$suiteMenuIndices[$targetSuite])
-  }
+  $InputScript = New-SuiteInputScript -SuiteIndex ([int]$suiteMenuIndices[$targetSuite])
 }
 if ($suiteMenuIndices.Contains($targetSuite) -and [string]::IsNullOrWhiteSpace($UntilOutput)) {
-  $UntilOutput = if ($Suite -eq "video") { $videoProbeDefinition.until_output } else { "END:" }
+  $UntilOutput = "END:"
 }
 
 $header = @(
@@ -611,7 +624,8 @@ $header = @(
   "suite_test: input_script=$InputScript",
   "suite_test: video_probe=$VideoProbe",
   "suite_test: until_output=$UntilOutput",
-  "suite_test: suite_sha256=$suiteHash"
+  "suite_test: suite_sha256=$suiteHash",
+  "suite_test: runner_inputs_sha256=$fingerprint"
 )
 
 $header | Tee-Object -FilePath $resultPath
@@ -716,6 +730,8 @@ function New-VideoProbeMetricSnapshot {
     unsupported_steps = $probeUnsupportedSteps
     fetch_failures = $probeFetchFailures
     frame_hash = $probeFrameHash
+    entry_pc = Get-SuiteMetric -Lines $Lines -Prefix "suite_runner" -Name "video_entry_pc"
+    view_tile = Convert-ToNullableInt (Get-SuiteMetric -Lines $Lines -Prefix "suite_runner" -Name "video_view_tile")
     rendered_scanlines = Convert-ToNullableInt (Get-SuiteMetric -Lines $Lines -Prefix "suite_runner" -Name "video_rendered_scanlines")
     supported_scanlines = Convert-ToNullableInt (Get-SuiteMetric -Lines $Lines -Prefix "suite_runner" -Name "video_supported_scanlines")
     forced_blank_scanlines = Convert-ToNullableInt (Get-SuiteMetric -Lines $Lines -Prefix "suite_runner" -Name "video_forced_blank_scanlines")
@@ -829,7 +845,7 @@ function Invoke-PairedVideoOracleEvidence {
     expected = $expectedSnapshot
     frame_hash_comparison = $hashComparison
     scanline_frame_hash_comparison = Compare-VideoHash -Actual $actualSnapshot.scanline_frame_hash -Expected $expectedSnapshot.scanline_frame_hash
-    note = "Diagnostic-only oracle evidence for the paired upstream $OracleName actual/expected views; it does not mark the interactive video suite green."
+    note = "Comparison of completed selected-view frames with upstream navigation hidden."
   }
 
   $firstFailure = $null
@@ -1650,6 +1666,7 @@ $result = [ordered]@{
   command = ".\tools\run-mgba-suite.ps1 -Suite $Suite -VideoProbe $VideoProbe -MaxSteps $MaxSteps -TraceSteps $TraceSteps -TraceWindow $TraceWindow -InputScript `"$InputScript`" -UntilOutput `"$UntilOutput`" -TraceFirstFailure:$TraceFirstFailure -FailOnRed:$FailOnRed"
   rom_path = $suitePath
   suite_sha256 = $suiteHash
+  runner_inputs_sha256 = $fingerprint
   text_result_path = $resultPath
   json_result_path = $jsonPath
   max_steps = $MaxSteps

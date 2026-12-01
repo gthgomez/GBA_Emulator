@@ -194,15 +194,13 @@ struct VideoFrameEvidence {
 };
 
 struct VideoProbeTarget {
-  std::uint16_t expected_mode = 0;
-  std::uint32_t min_attempted_steps = 0;
-  bool require_bitmap_pixels = false;
-  bool require_bg_pixels = false;
-  bool require_obj_pixels = false;
-  bool require_bg0_enable = false;
-  bool require_window_enable = false;
-  bool require_bg2_enable = true;
-  bool require_obj_enable = false;
+  std::uint16_t expected_mode;
+  std::size_t test_index;
+  bool expected_view;
+
+  [[nodiscard]] std::uint16_t navigation_tile() const {
+    return expected_view ? 0x200U : 0x220U;
+  }
 };
 
 struct RunnerDiagnostic {
@@ -337,40 +335,73 @@ VideoFrameEvidence render_video_frame_evidence(gba::core::CoreSession& session,
   return evidence;
 }
 
-std::optional<VideoProbeTarget> video_probe_target(std::string_view until_output) {
-  if (until_output == "VIDEO:MODE3_BITMAP") {
-    return VideoProbeTarget{3, 0, true, false, false, false, false, true, false};
-  }
-  if (until_output == "VIDEO:MODE4_BITMAP") {
-    return VideoProbeTarget{4, 0, true, false, false, false, false, true, false};
-  }
-  if (until_output == "VIDEO:BASIC_MODE3_EXPECTED" ||
-      until_output == "VIDEO:BASIC_MODE4_EXPECTED") {
-    return VideoProbeTarget{0, 0, false, true, false, false, false, true, false};
-  }
-  if (until_output == "VIDEO:DEGENERATE_OBJ_ACTUAL") {
-    return VideoProbeTarget{0, 0, false, false, true, false, false, false, true};
-  }
-  if (until_output == "VIDEO:DEGENERATE_OBJ_EXPECTED") {
-    return VideoProbeTarget{0, 0, false, true, false, false, false, true, false};
-  }
-  if (until_output == "VIDEO:LAYER_TOGGLE_ACTUAL" ||
-      until_output == "VIDEO:LAYER_TOGGLE_EXPECTED") {
-    return VideoProbeTarget{0, 6800000, false, true, false, true, false, false, false};
-  }
-  if (until_output == "VIDEO:LAYER_TOGGLE_2_ACTUAL" ||
-      until_output == "VIDEO:LAYER_TOGGLE_2_EXPECTED") {
-    return VideoProbeTarget{0, 7100000, false, true, false, true, false, false, false};
-  }
-  if (until_output == "VIDEO:OAM_UPDATE_DELAY_ACTUAL" ||
-      until_output == "VIDEO:OAM_UPDATE_DELAY_EXPECTED") {
-    return VideoProbeTarget{0, 7450000, false, true, false, true, false, false, false};
-  }
-  if (until_output == "VIDEO:WINDOW_OFFSCREEN_RESET_ACTUAL" ||
-      until_output == "VIDEO:WINDOW_OFFSCREEN_RESET_EXPECTED") {
-    return VideoProbeTarget{0, 7800000, false, true, false, true, true, false, false};
+std::optional<VideoProbeTarget> video_probe_target(std::string_view marker) {
+  constexpr std::array<std::string_view, 7> actual{
+      "VIDEO:MODE3_BITMAP", "VIDEO:MODE4_BITMAP", "VIDEO:DEGENERATE_OBJ_ACTUAL",
+      "VIDEO:LAYER_TOGGLE_ACTUAL", "VIDEO:LAYER_TOGGLE_2_ACTUAL",
+      "VIDEO:OAM_UPDATE_DELAY_ACTUAL", "VIDEO:WINDOW_OFFSCREEN_RESET_ACTUAL"};
+  constexpr std::array<std::string_view, 7> expected{
+      "VIDEO:BASIC_MODE3_EXPECTED", "VIDEO:BASIC_MODE4_EXPECTED",
+      "VIDEO:DEGENERATE_OBJ_EXPECTED", "VIDEO:LAYER_TOGGLE_EXPECTED",
+      "VIDEO:LAYER_TOGGLE_2_EXPECTED", "VIDEO:OAM_UPDATE_DELAY_EXPECTED",
+      "VIDEO:WINDOW_OFFSCREEN_RESET_EXPECTED"};
+  constexpr std::array<std::uint16_t, 7> actual_mode{3U, 4U, 0U, 0U, 0U, 0U, 0U};
+  for (std::size_t i = 0; i < actual.size(); ++i) {
+    if (marker == actual[i]) {
+      return VideoProbeTarget{actual_mode[i], i, false};
+    }
+    if (marker == expected[i]) {
+      return VideoProbeTarget{0U, i, true};
+    }
   }
   return std::nullopt;
+}
+
+// Identify the selected guest callback in the pinned suite's read-only test
+// table. The names identify the table across toolchains that relocate it.
+std::optional<std::uint32_t> video_probe_entry(const std::vector<std::uint8_t>& rom,
+                                               const VideoProbeTarget& target) {
+  constexpr std::uint32_t kRomBase = 0x08000000U;
+  constexpr std::size_t kRowBytes = 12;
+  constexpr std::array<std::string_view, 7> names{
+      "Basic Mode 3", "Basic Mode 4", "Degenerate OBJ transforms",
+      "Layer toggle", "Layer toggle 2", "OAM Update Delay", "Window offscreen reset"};
+  const auto word = [&rom](std::size_t at) {
+    return static_cast<std::uint32_t>(rom[at]) |
+           (static_cast<std::uint32_t>(rom[at + 1]) << 8U) |
+           (static_cast<std::uint32_t>(rom[at + 2]) << 16U) |
+           (static_cast<std::uint32_t>(rom[at + 3]) << 24U);
+  };
+  const auto in_rom = [&rom](std::uint32_t address) {
+    return address >= kRomBase && address - kRomBase < rom.size();
+  };
+  std::optional<std::uint32_t> found;
+  for (std::size_t row = 0; row + kRowBytes * names.size() <= rom.size(); row += 4) {
+    bool matches = true;
+    for (std::size_t i = 0; i < names.size(); ++i) {
+      const auto at = row + kRowBytes * i;
+      const auto name = word(at);
+      if (!in_rom(name) || !in_rom(word(at + 4)) || !in_rom(word(at + 8))) {
+        matches = false;
+        break;
+      }
+      const auto name_offset = name - kRomBase;
+      if (names[i].size() >= rom.size() - name_offset ||
+          std::string_view(reinterpret_cast<const char*>(rom.data() + name_offset),
+                           names[i].size()) != names[i] ||
+          rom[name_offset + names[i].size()] != 0) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) {
+      if (found.has_value()) {
+        return std::nullopt;
+      }
+      found = word(row + kRowBytes * target.test_index + (target.expected_view ? 4 : 8)) & ~1U;
+    }
+  }
+  return found;
 }
 
 struct VideoScanlineEvidence {
@@ -389,77 +420,6 @@ struct VideoScanlineEvidence {
   std::int16_t first_captured_scanline = -1;
   std::int16_t last_captured_scanline = -1;
 };
-
-VideoScanlineEvidence render_video_scanline_evidence(gba::core::CoreSession& session,
-                                                     bool mask_oam0) {
-  const VideoFrameEvidence frame = render_video_frame_evidence(session, mask_oam0);
-  VideoScanlineEvidence evidence{};
-  evidence.active = true;
-  evidence.complete = frame.rendered_scanlines == gba::core::PpuRenderer::kScreenHeight;
-  evidence.captured_scanlines = frame.rendered_scanlines;
-  evidence.supported_scanlines = frame.supported_scanlines;
-  evidence.forced_blank_scanlines = frame.forced_blank_scanlines;
-  evidence.unsupported_scanlines = frame.unsupported_scanlines;
-  evidence.bg_pixels = frame.bg_pixels;
-  evidence.obj_pixels = frame.obj_pixels;
-  evidence.bitmap_pixels = frame.bitmap_pixels;
-  evidence.window_masked_pixels = frame.window_masked_pixels;
-  evidence.blend_pixels = frame.blend_pixels;
-  evidence.first_captured_scanline =
-      evidence.complete ? 0 : static_cast<std::int16_t>(-1);
-  evidence.last_captured_scanline =
-      evidence.complete
-          ? static_cast<std::int16_t>(gba::core::PpuRenderer::kScreenHeight - 1)
-          : static_cast<std::int16_t>(-1);
-  evidence.frame_hash = frame.frame_hash;
-  return evidence;
-}
-
-bool video_probe_reached(gba::core::CoreSession& session,
-                         const VideoProbeTarget& target,
-                         std::uint32_t attempted_steps) {
-  const gba::core::PpuRenderControl control = session.ppu().render_control();
-  constexpr std::uint16_t kModeMask = 0x0007;
-  constexpr std::uint16_t kForcedBlank = 0x0080;
-  constexpr std::uint16_t kBg0Enable = 0x0100;
-  constexpr std::uint16_t kBg2Enable = 0x0400;
-  constexpr std::uint16_t kObjEnable = 0x1000;
-  constexpr std::uint16_t kWindowEnable = 0x6000;
-  if (attempted_steps < target.min_attempted_steps) {
-    return false;
-  }
-  if ((control.dispcnt & kModeMask) != target.expected_mode ||
-      (control.dispcnt & kForcedBlank) != 0) {
-    return false;
-  }
-  if (target.require_bg0_enable && (control.dispcnt & kBg0Enable) == 0) {
-    return false;
-  }
-  if (target.require_window_enable && (control.dispcnt & kWindowEnable) == 0) {
-    return false;
-  }
-  if (target.require_bg2_enable && (control.dispcnt & kBg2Enable) == 0) {
-    return false;
-  }
-  if (target.require_obj_enable && (control.dispcnt & kObjEnable) == 0) {
-    return false;
-  }
-
-  const VideoFrameEvidence evidence = render_video_frame_evidence(session, false);
-  if (evidence.supported_scanlines != gba::core::PpuRenderer::kScreenHeight) {
-    return false;
-  }
-  if (target.require_bitmap_pixels && evidence.bitmap_pixels == 0) {
-    return false;
-  }
-  if (target.require_bg_pixels && evidence.bg_pixels == 0) {
-    return false;
-  }
-  if (target.require_obj_pixels && evidence.obj_pixels == 0) {
-    return false;
-  }
-  return true;
-}
 
 struct InputEvent {
   std::uint32_t step = 0;
@@ -574,96 +534,179 @@ std::int32_t read_u8_or(const gba::core::MemoryBus& memory, std::uint32_t addres
 
 class VideoScanlineCapture {
  public:
-  void observe(gba::core::CoreSession& session, bool enabled) {
-    const std::uint16_t vcount = session.ppu().vcount();
+  void attach(gba::core::CoreSession& session, const VideoProbeTarget& target,
+              std::uint32_t entry) {
+    session_ = &session;
+    target_ = target;
+    entry_ = entry;
+    (void)session.scheduler().set_scanline_observer(
+        {this, [](void* context, std::uint16_t line) {
+           static_cast<VideoScanlineCapture*>(context)->capture(line);
+         }});
+  }
 
-    if (!enabled) {
-      active_ = false;
-      has_last_vcount_ = false;
-      reset_frame();
-      complete_evidence_ = {};
-      has_complete_evidence_ = false;
+  void after_step(std::uint32_t pc) {
+    entry_reached_ = entry_reached_ || pc == entry_;
+  }
+
+  void drive_view_selection() {
+    constexpr std::uint16_t kActualTile = 0x220U;
+    constexpr std::uint16_t kExpectedTile = 0x200U;
+    const std::uint16_t tile = view_tile();
+    if (tile != kActualTile && tile != kExpectedTile) {
       return;
     }
-    if (!active_) {
-      active_ = true;
-      reset_frame();
+    if (tile != target_.navigation_tile()) {
+      set_input(target_.expected_view ? gba::core::KeypadButton::right
+                                      : gba::core::KeypadButton::left);
+    } else if (entry_reached_ && !navigation_hidden()) {
+      set_input(gba::core::KeypadButton::start);
+    } else if (entry_reached_) {
+      set_input(std::nullopt);
+      armed_ = true;
     }
-    if (has_last_vcount_ && vcount < last_vcount_) {
-      reset_frame();
-    }
-    has_last_vcount_ = true;
-    last_vcount_ = vcount;
+  }
 
-    const gba::core::PpuRenderControl control = session.ppu().render_control();
-    constexpr std::uint16_t kForcedBlank = 0x0080;
-    if ((control.dispcnt & kForcedBlank) != 0) {
+  [[nodiscard]] const VideoScanlineEvidence& evidence() const { return evidence_; }
+  [[nodiscard]] std::uint32_t entry() const { return entry_reached_ ? entry_ : 0U; }
+
+  [[nodiscard]] std::uint16_t view_tile() const {
+    constexpr std::uint32_t kOam0Attr2 = 0x07000004U;
+    constexpr std::uint16_t kTileMask = 0x03FFU;
+    return session_ == nullptr ? 0U
+        : session_->memory().read16(kOam0Attr2).value_or(0U) & kTileMask;
+  }
+
+ private:
+  void set_input(std::optional<gba::core::KeypadButton> button) {
+    const auto next = button.has_value() ? static_cast<std::uint16_t>(*button) : 0U;
+    if (next != held_input_) {
+      (void)session_->keypad().set_pressed_mask(next);
+      session_->keypad().poll_interrupt(session_->interrupts());
+      held_input_ = next;
+    }
+  }
+
+  [[nodiscard]] bool navigation_hidden() const {
+    constexpr std::uint32_t kOam0Attr0 = 0x07000000U;
+    constexpr std::uint16_t kObjDisabled = 0x0200U;
+    return (session_->memory().read16(kOam0Attr0).value_or(0U) & kObjDisabled) != 0;
+  }
+
+  void capture(std::uint16_t line) {
+    if (!armed_ || evidence_.complete) {
       return;
     }
-
-    if (vcount >= gba::core::PpuRenderer::kScreenHeight ||
-        captured_.at(vcount)) {
+    constexpr std::uint16_t kForcedBlank = 0x0080U;
+    constexpr std::uint16_t kModeMask = 0x0007U;
+    const auto control = session_->ppu().render_control();
+    if (line == 0) {
+      capturing_ = true;
+      evidence_ = {};
+      renderer_.clear();
+    }
+    if (!capturing_) {
       return;
     }
-
-    const gba::core::PpuRenderStats stats = renderer_.render_scanline(
-        session.memory(), control, vcount);
-    captured_.at(vcount) = true;
+    if (line != evidence_.captured_scanlines ||
+        view_tile() != target_.navigation_tile() ||
+        !navigation_hidden() ||
+        (control.dispcnt & kModeMask) != target_.expected_mode ||
+        (control.dispcnt & kForcedBlank) != 0) {
+      capturing_ = false;
+      return;
+    }
+    const auto stats = renderer_.render_scanline(session_->memory(), control, line);
     evidence_.active = true;
+    evidence_.first_captured_scanline = 0;
+    evidence_.last_captured_scanline = static_cast<std::int16_t>(line);
     ++evidence_.captured_scanlines;
-    evidence_.complete =
-        evidence_.captured_scanlines == gba::core::PpuRenderer::kScreenHeight;
     if (stats.supported_mode) {
       ++evidence_.supported_scanlines;
     } else {
       ++evidence_.unsupported_scanlines;
-    }
-    if (stats.forced_blank) {
-      ++evidence_.forced_blank_scanlines;
     }
     evidence_.bg_pixels += stats.bg_pixels;
     evidence_.obj_pixels += stats.obj_pixels;
     evidence_.bitmap_pixels += stats.bitmap_pixels;
     evidence_.window_masked_pixels += stats.window_masked_pixels;
     evidence_.blend_pixels += stats.blend_pixels;
-    if (evidence_.first_captured_scanline < 0) {
-      evidence_.first_captured_scanline = static_cast<std::int16_t>(vcount);
-    }
-    evidence_.last_captured_scanline = static_cast<std::int16_t>(vcount);
-    if (evidence_.complete) {
-      complete_evidence_ = evidence_;
-      complete_evidence_.frame_hash = hash_framebuffer(renderer_.framebuffer());
-      has_complete_evidence_ = true;
+    if (evidence_.captured_scanlines == gba::core::PpuRenderer::kScreenHeight) {
+      evidence_.complete = true;
+      evidence_.frame_hash = hash_framebuffer(renderer_.framebuffer());
     }
   }
 
-  [[nodiscard]] VideoScanlineEvidence evidence() const {
-    if (has_complete_evidence_) {
-      return complete_evidence_;
-    }
-    VideoScanlineEvidence result = evidence_;
-    if (result.captured_scanlines != 0) {
-      result.frame_hash = hash_framebuffer(renderer_.framebuffer());
-    }
-    return result;
-  }
-
- private:
-  void reset_frame() {
-    renderer_.clear();
-    captured_.fill(false);
-    evidence_ = {};
-  }
-
+  gba::core::CoreSession* session_ = nullptr;
+  VideoProbeTarget target_{};
+  std::uint32_t entry_ = 0;
+  std::uint16_t held_input_ = 0;
+  bool entry_reached_ = false;
+  bool armed_ = false;
+  bool capturing_ = false;
   gba::core::PpuRenderer renderer_;
-  std::array<bool, gba::core::PpuRenderer::kScreenHeight> captured_{};
   VideoScanlineEvidence evidence_{};
-  VideoScanlineEvidence complete_evidence_{};
-  bool active_ = false;
-  bool has_last_vcount_ = false;
-  bool has_complete_evidence_ = false;
-  std::uint16_t last_vcount_ = 0;
 };
+
+gba::core::CoreSchedulerRunResult run_video_probe(
+    gba::core::CoreSession& session, std::uint32_t max_steps,
+    const std::vector<InputEvent>& events, VideoScanlineCapture& capture,
+    RunnerLastStep& last_step, RunnerStop& stop) {
+  using gba::core::CoreRunStopReason;
+  using gba::core::ExecuteStatus;
+  gba::core::CoreSchedulerRunResult result{};
+  result.requested_steps = max_steps;
+  result.stop_reason = CoreRunStopReason::max_steps;
+  std::size_t next_event = 0;
+  for (std::uint32_t index = 0; index < max_steps; ++index) {
+    while (next_event < events.size() && events[next_event].step == index) {
+      (void)session.keypad().set_pressed_mask(events[next_event].pressed_mask);
+      session.keypad().poll_interrupt(session.interrupts());
+      ++next_event;
+    }
+    // Once the menu script finishes, let the guest's view marker acknowledge
+    // each input. Key timing need not depend on instruction throughput.
+    if (next_event == events.size() && (index & 255U) == 0) {
+      capture.drive_view_selection();
+    }
+    const auto step = session.step();
+    last_step.index = index;
+    last_step.fetch_address = step.fetch_address;
+    last_step.instruction_set = step.instruction_set;
+    last_step.instruction = step.instruction;
+    last_step.fetch_failed = step.fetch_failed;
+    if (step.fetch_failed) {
+      ++result.fetch_failures;
+      result.stop_reason = CoreRunStopReason::fetch_failed;
+      stop.reason = "fetch_failed";
+      break;
+    }
+    ++result.attempted_steps;
+    const auto status = step.step.has_value()
+        ? step.step->cpu_step.status : ExecuteStatus::unsupported;
+    last_step.status = status;
+    if (status == ExecuteStatus::executed) {
+      ++result.executed_steps;
+      capture.after_step(step.fetch_address);
+    } else if (status == ExecuteStatus::skipped_condition) {
+      ++result.skipped_steps;
+    } else {
+      ++result.unsupported_steps;
+      result.stop_reason = CoreRunStopReason::unsupported_instruction;
+      stop.reason = "unsupported_instruction";
+      break;
+    }
+    if (capture.evidence().complete) {
+      stop.reason = "video_probe";
+      stop.until_output_matched = true;
+      break;
+    }
+  }
+  last_step.pc = session.cpu().register_value(gba::core::Arm7tdmi::kPc);
+  result.final_pc = last_step.pc;
+  result.scheduler_cycles = session.scheduler().scheduler_cycles();
+  return result;
+}
 
 std::optional<std::uint32_t> diagnostic_word(const gba::core::MemoryBus& memory,
                                              std::uint32_t address) {
@@ -874,7 +917,6 @@ gba::core::CoreSchedulerRunResult run_with_last_step(gba::core::CoreSession& ses
                                                      std::deque<RunnerLastStep>& recent_steps,
                                                      std::vector<RunnerWatchChange>& watch_changes,
                                                      std::vector<RunnerDiagnostic>& diagnostics,
-                                                     VideoScanlineCapture& video_scanlines,
                                                      std::size_t recent_step_limit) {
   gba::core::CoreSchedulerRunResult result{};
   // Field-named initialization (C++17 has no designated initializers): the
@@ -899,8 +941,6 @@ gba::core::CoreSchedulerRunResult run_with_last_step(gba::core::CoreSession& ses
   constexpr std::uint32_t kUntilOutputGraceSteps = 4096;
   bool until_output_seen = false;
   std::uint32_t until_output_grace_remaining = 0;
-  const std::optional<VideoProbeTarget> video_probe =
-      video_probe_target(until_output);
   for (std::uint32_t index = 0; index < max_steps; ++index) {
     while (next_event < events.size() && events.at(next_event).step == index) {
       [[maybe_unused]] const bool input_applied =
@@ -1059,7 +1099,6 @@ gba::core::CoreSchedulerRunResult run_with_last_step(gba::core::CoreSession& ses
     if (recent_step_limit != 0 && recent_steps.size() > recent_step_limit) {
       recent_steps.pop_front();
     }
-    video_scanlines.observe(session, video_probe.has_value());
 
     if (step.fetch_failed) {
       ++result.fetch_failures;
@@ -1079,13 +1118,6 @@ gba::core::CoreSchedulerRunResult run_with_last_step(gba::core::CoreSession& ses
       ++result.unsupported_steps;
       result.stop_reason = gba::core::CoreRunStopReason::unsupported_instruction;
       runner_stop.reason = "unsupported_instruction";
-      break;
-    }
-
-    if (video_probe.has_value() &&
-        video_probe_reached(session, video_probe.value(), result.attempted_steps)) {
-      runner_stop.reason = "video_probe";
-      runner_stop.until_output_matched = true;
       break;
     }
 
@@ -1487,10 +1519,22 @@ int main(int argc, char** argv) {
     std::vector<RunnerWatchChange> watch_changes;
     std::vector<RunnerDiagnostic> diagnostics;
     VideoScanlineCapture video_scanlines;
+    const auto probe = video_probe_target(until_output);
+    if (probe.has_value()) {
+      const auto entry = video_probe_entry(rom, *probe);
+      if (!entry.has_value()) {
+        std::cerr << "suite_runner: could not identify video test in suite ROM\n";
+        return 1;
+      }
+      video_scanlines.attach(session, *probe, *entry);
+    }
     const gba::core::CoreSchedulerRunResult result =
-        run_with_last_step(session, max_steps, last_step, input_events, until_output,
-                           runner_stop, recent_steps, watch_changes, diagnostics,
-                           video_scanlines, recent_trace_limit);
+        probe.has_value()
+            ? run_video_probe(session, max_steps, input_events, video_scanlines,
+                              last_step, runner_stop)
+            : run_with_last_step(session, max_steps, last_step, input_events, until_output,
+                                 runner_stop, recent_steps, watch_changes, diagnostics,
+                                 recent_trace_limit);
 
     std::cout << "suite_runner: requested_steps=" << result.requested_steps << '\n';
     std::cout << "suite_runner: attempted_steps=" << result.attempted_steps << '\n';
@@ -1510,15 +1554,13 @@ int main(int argc, char** argv) {
     std::cout << "suite_runner: state_hash=" << session.state_hash() << '\n';
     std::cout << "suite_runner: thumb_misfetch_recovery_count="
               << session.scheduler().thumb_misfetch_recovery_count() << '\n';
-    const bool mask_oam0_for_video_evidence =
-        until_output == "VIDEO:DEGENERATE_OBJ_ACTUAL";
-    const VideoFrameEvidence video_frame =
-        render_video_frame_evidence(session, mask_oam0_for_video_evidence);
-    const VideoScanlineEvidence video_scanline =
-        runner_stop.reason == "video_probe"
-            ? render_video_scanline_evidence(session, mask_oam0_for_video_evidence)
-            : video_scanlines.evidence();
-    std::cout << "suite_runner: video_frame_hash=" << video_frame.frame_hash << '\n';
+    const VideoFrameEvidence video_frame = render_video_frame_evidence(session, false);
+    const auto& video_scanline = video_scanlines.evidence();
+    const auto evidence_hash = video_scanline.complete ? video_scanline.frame_hash : video_frame.frame_hash;
+    std::cout << "suite_runner: video_entry_pc=0x" << std::hex << video_scanlines.entry()
+              << std::dec << '\n';
+    std::cout << "suite_runner: video_view_tile=" << video_scanlines.view_tile() << '\n';
+    std::cout << "suite_runner: video_frame_hash=" << evidence_hash << '\n';
     std::cout << "suite_runner: video_rendered_scanlines="
               << video_frame.rendered_scanlines << '\n';
     std::cout << "suite_runner: video_supported_scanlines="
@@ -1629,7 +1671,7 @@ int main(int argc, char** argv) {
               << ",\"final_pc\":\"0x" << std::hex << result.final_pc << std::dec
               << "\",\"state_hash\":\"" << session.state_hash() << "\",\"debug_bytes\":"
               << debug.size() << ",\"sram_text_bytes\":" << save_text.size()
-              << ",\"video_frame_hash\":\"" << video_frame.frame_hash
+              << ",\"video_frame_hash\":\"" << evidence_hash
               << "\",\"video_rendered_scanlines\":"
               << video_frame.rendered_scanlines
               << ",\"video_supported_scanlines\":"
