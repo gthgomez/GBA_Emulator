@@ -94,11 +94,11 @@ int main() {
   expect(session->memory().write32(BiosHleConstants::kUserIrqHandlerPointer,
                                     0x03000100), "IRQ handler pointer");
 
-  // v3 predates the empty outer-IRQ and pending-work counts.
+  // v3 predates the empty outer-IRQ and pending-work counts and the window latch.
   auto legacy = SaveStateCodec::encode(*session);
   expect(legacy.size() >= 20, "snapshot has frame count");
   set_legacy_header(legacy, 3, 1869358511553600127ULL);
-  legacy.resize(legacy.size() - 8);
+  legacy.resize(legacy.size() - 9);
   auto legacy_restored = std::make_unique<CoreSession>();
   expect(SaveStateCodec::decode_into(*legacy_restored, legacy).status ==
              SaveStateDecodeStatus::ok,
@@ -114,15 +114,15 @@ int main() {
   cpu.set_register(15, BiosHleConstants::kIrqVectorAddress);
   expect(session->step().step.has_value(), "outer dispatch");
   const auto active = SaveStateCodec::encode(*session);
-  // Registers precede 21 scalar bytes and two empty vector counts.
+  // Registers precede 21 scalar bytes, two empty vector counts and the window latch.
   for (std::size_t byte = 0; byte < 52; ++byte) {
-    expect_corruption_rejected(active, active.size() - 81 + byte);
+    expect_corruption_rejected(active, active.size() - 82 + byte);
   }
   // Golden hashes captured from the v4 encoder before the integrity repair.
   // v3/v4 share the active-register layout and historical hash calculation.
   for (const auto version : {3U, 4U}) {
     auto old_active = active;
-    old_active.resize(old_active.size() - 4); // v6 work count
+    old_active.resize(old_active.size() - 5); // v6 work count and v7 window latch
     set_legacy_header(old_active, version, 9517732750589066455ULL);
     if (version == 3) old_active.resize(old_active.size() - 4);
     auto restored_active = std::make_unique<CoreSession>();
@@ -146,13 +146,13 @@ int main() {
   expect(session->step().step.has_value(), "inner dispatch");
 
   const auto encoded = SaveStateCodec::encode(*session);
-  expect(encoded[4] == 6, "new snapshots include pending-work version");
-  // One outer frame ends in LR(4), presence(1), registers(52), flags(2).
+  expect(encoded[4] == 7, "new snapshots include the window latch");
+  // The outer registers precede two flags, the work count and the window latch.
   for (std::size_t byte = 0; byte < 52; ++byte) {
-    expect_corruption_rejected(encoded, encoded.size() - 58 + byte);
+    expect_corruption_rejected(encoded, encoded.size() - 59 + byte);
   }
   auto old_nested = encoded;
-  old_nested.resize(old_nested.size() - 4);
+  old_nested.resize(old_nested.size() - 5);
   set_legacy_header(old_nested, 4, 2430423098251959970ULL);
   auto migrated = std::make_unique<CoreSession>();
   expect(SaveStateCodec::decode_into(*migrated, old_nested).status ==
@@ -161,7 +161,7 @@ int main() {
   expect(migrated->state_hash() == session->state_hash(),
          "legacy outer registers migrate to the full machine hash");
   auto tampered = encoded;
-  tampered.at(tampered.size() - 5) ^= 1U;
+  tampered.at(tampered.size() - 6) ^= 1U;
   auto rejected = std::make_unique<CoreSession>();
   const auto rejected_hash = rejected->state_hash();
   expect(SaveStateCodec::decode_into(*rejected, tampered).status ==

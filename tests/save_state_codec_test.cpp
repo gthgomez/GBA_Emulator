@@ -106,6 +106,17 @@ void window_latch_test() {
   expect(SaveStateCodec::decode_into(*target, damaged).status == SaveStateDecodeStatus::state_hash_mismatch,
          "window latch corruption is detected before changing the target");
   expect(target->state_hash() == source->state_hash(), "a bad latch leaves the target untouched");
+
+  auto old_ppu = source->ppu().save_state();
+  old_ppu.vertical_window_mask = 0;
+  expect(source->ppu().load_state(old_ppu), "clear the derived latch for a v6 fixture");
+  auto legacy = SaveStateCodec::encode(*source);
+  legacy[4] = 6;
+  legacy.pop_back();
+  expect(SaveStateCodec::decode_into(*target, legacy).status == SaveStateDecodeStatus::ok,
+         "v6 verifies the historical hash before restoring the derived latch");
+  expect(target->ppu().scanline_render_control().vertical_window_mask == 2,
+         "v6 derives a window that stayed open across frame wrap");
 }
 }  // namespace
 
