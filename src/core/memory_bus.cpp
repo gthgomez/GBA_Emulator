@@ -751,6 +751,11 @@ std::uint64_t MemoryBus::state_hash() const {
 
 MemoryBus::State MemoryBus::save_state() const {
   State state;
+  save_state_into(state);
+  return state;
+}
+
+void MemoryBus::save_state_into(State& state) const {
   state.ewram = ewram_;
   state.iwram = iwram_;
   state.palette = palette_;
@@ -766,7 +771,6 @@ MemoryBus::State MemoryBus::save_state() const {
   state.open_bus_latch_valid = open_bus_latch_valid_;
   state.mgba_debug_string = mgba_debug_string_;
   state.debug_output = debug_output_;
-  return state;
 }
 
 bool MemoryBus::load_state(const State& state) {

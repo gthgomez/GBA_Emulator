@@ -514,8 +514,8 @@ bool DesktopApp::write_save_state(int slot) {
   try {
     // The short capture remains on the emulation thread. Hashing, encoding
     // and file IO run on a private machine, with no live emulator references.
-    auto snapshot = std::make_unique<gba::core::CoreSessionState>(
-        runtime_.session().save_state());
+    auto snapshot = std::make_unique<gba::core::CoreSessionState>();
+    runtime_.session().save_state_into(*snapshot);
     const bool started = save_state_writer_.start(
         path, [snapshot = std::move(snapshot)]() mutable {
           auto machine = std::make_unique<gba::core::CoreSession>();

@@ -288,6 +288,7 @@ class MemoryBus {
   void clear_debug_output();
   [[nodiscard]] std::uint64_t state_hash() const;
   [[nodiscard]] State save_state() const;
+  void save_state_into(State& state) const;
   [[nodiscard]] bool load_state(const State& state);
   [[nodiscard]] bool write8(std::uint32_t address, std::uint8_t value);
   [[nodiscard]] bool write16(std::uint32_t address, std::uint16_t value);

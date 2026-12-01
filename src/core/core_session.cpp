@@ -187,10 +187,25 @@ bool CoreSession::set_input_mask(std::uint16_t pressed_mask) {
 }
 
 CoreSessionState CoreSession::save_state() const {
-  MemoryBus memory_state = memory_;
-  memory_state.clear_io_callbacks();
-  return {cpu_, memory_state, interrupts_, timers_, dma_, ppu_, apu_, bios_, keypad_, waitcnt_,
-          io_.save_state(), scheduler_.save_state()};
+  CoreSessionState state;
+  save_state_into(state);
+  return state;
+}
+
+void CoreSession::save_state_into(CoreSessionState& state) const {
+  state.cpu = cpu_;
+  state.memory = memory_;
+  state.memory.clear_io_callbacks();
+  state.interrupts = interrupts_;
+  state.timers = timers_;
+  state.dma = dma_;
+  state.ppu = ppu_;
+  state.apu = apu_;
+  state.bios = bios_;
+  state.keypad = keypad_;
+  state.waitcnt = waitcnt_;
+  state.io = io_.save_state();
+  state.scheduler = scheduler_.save_state();
 }
 
 void CoreSession::load_state(const CoreSessionState& state) {

@@ -855,12 +855,12 @@ bool parse_io_state(Reader& reader, IoRegistersState& io) {
 
 std::vector<std::uint8_t> SaveStateCodec::encode(const CoreSession& session) {
   // Const whole-machine view; the dma/ppu/apu accessors lack const overloads.
-  // A CoreSessionState is ~405 KB and a MemoryBus::State ~396 KB (fixed
-  // EWRAM/VRAM/IWRAM arrays); both live on the heap so repeated encode() calls
-  // do not stack these snapshots against the thread-stack reservation (2 MiB
-  // for MinGW-w64 executables, 1 MiB for MSVC defaults).
-  const auto machine = std::make_unique<CoreSessionState>(session.save_state());
-  const auto memory = std::make_unique<MemoryBus::State>(machine->memory.save_state());
+  // Fill snapshots in their final location. Passing a returned aggregate to
+  // make_unique still materializes its inline RAM arrays on the caller's stack.
+  const auto machine = std::make_unique<CoreSessionState>();
+  session.save_state_into(*machine);
+  const auto memory = std::make_unique<MemoryBus::State>();
+  machine->memory.save_state_into(*memory);
   const Arm7tdmi::State cpu = machine->cpu.save_state();
   const Timers::State timers = machine->timers.save_state();
   const DmaController::State dma = machine->dma.save_state();
