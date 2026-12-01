@@ -1,9 +1,5 @@
-# SINGLE-WRITER ASSUMPTION: this script overwrites the shared
-# build\test-results\mgba-suite-latest.json (and mgba-suite-all-latest.md for
-# -Suite all) on every run. Timestamped per-run artifacts are unique, the
-# "latest" copies are not: concurrent runs clobber each other's "latest"
-# files, and the -Suite all mode additionally reads mgba-suite-latest.json
-# after each child invocation. Serialize runs or isolate via separate checkouts.
+# The default "latest" copies are intended for manual inspection. Automated
+# callers consume the per-invocation artifact path.
 param(
   [uint32]$MaxSteps = 0,
   [uint32]$TraceSteps = 0,
@@ -16,7 +12,8 @@ param(
   [string]$UntilOutput = "",
   [switch]$TraceFirstFailure,
   [switch]$FailOnRed,
-  [switch]$UpdateDocs
+  [switch]$UpdateDocs,
+  [string]$ResultsDirectory
 )
 
 # Requires PowerShell 7.3+ for $PSNativeCommandUseErrorActionPreference.
@@ -24,11 +21,17 @@ param(
 
 $ErrorActionPreference = "Stop"
 $PSNativeCommandUseErrorActionPreference = $true
+. (Join-Path $PSScriptRoot "video-oracle-gate.ps1")
 
 $repoRoot = Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")
 $buildDir = Join-Path $repoRoot "build"
-$resultsDir = Join-Path $buildDir "test-results"
-$runnerPath = Join-Path $buildDir "mgba-suite-runner-$PID.exe"
+$resultsDir = if ($ResultsDirectory) {
+  [IO.Path]::GetFullPath($ResultsDirectory)
+} else {
+  Join-Path $buildDir "test-results"
+}
+$invocationId = [guid]::NewGuid().ToString("N")
+$runnerPath = Join-Path $buildDir "mgba-suite-runner-$invocationId.exe"
 $suitePath = Join-Path $buildDir "test-suite-build\mgba-suite\suite.gba"
 $latestJsonPath = Join-Path $resultsDir "mgba-suite-latest.json"
 $docPath = Join-Path $repoRoot "docs\mgba-suite-test-results.md"
@@ -300,6 +303,12 @@ function ConvertTo-SuiteGreenStatus {
   if ($null -eq $SuiteResult -or $null -eq $SuiteResult.parsed -or $null -eq $SuiteResult.runner) {
     return "RED"
   }
+  if ($SuiteResult.suite_request -eq "video") {
+    if (Get-VideoOracleFailure -SuiteResult $SuiteResult -Probe $SuiteResult.video_probe) {
+      return "RED"
+    }
+    return "GREEN"
+  }
   if ($null -ne $SuiteResult.runner.runner_exit_code -and
       [int]$SuiteResult.runner.runner_exit_code -ne 0) {
     return "RED"
@@ -343,7 +352,7 @@ function ConvertTo-CategorySummaryText {
 if ($Suite -eq "all") {
   $suiteHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $suitePath).Hash
   $timestamp = Get-Date -Format "yyyyMMdd-HHmmss"
-  $artifactStem = "mgba-suite-all-$timestamp-$PID"
+  $artifactStem = "mgba-suite-all-$timestamp-$invocationId"
   $jsonPath = Join-Path $resultsDir "$artifactStem.json"
   $markdownPath = Join-Path $resultsDir "$artifactStem.md"
   $latestMarkdownPath = Join-Path $resultsDir "mgba-suite-all-latest.md"
@@ -352,15 +361,16 @@ if ($Suite -eq "all") {
   $rows = New-Object System.Collections.Generic.List[object]
   foreach ($suiteName in $allSuiteOrder) {
     $suiteError = $null
+    $childJsonPath = $null
     try {
-      & $PSCommandPath -Suite $suiteName -MaxSteps $MaxSteps -TraceSteps $TraceSteps -TraceWindow $TraceWindow -UntilOutput $childUntilOutput -TraceFirstFailure:$TraceFirstFailure | Out-Null
+      $output = @(& $PSCommandPath -Suite $suiteName -MaxSteps $MaxSteps -TraceSteps $TraceSteps -TraceWindow $TraceWindow -UntilOutput $childUntilOutput -TraceFirstFailure:$TraceFirstFailure -ResultsDirectory $resultsDir)
+      $childJsonPath = Get-MgbaJsonResultPath -OutputLines $output
     } catch {
       $suiteError = $_.Exception.Message
     }
 
-    $childJsonPath = Join-Path $resultsDir "mgba-suite-latest.json"
     $child = $null
-    if (Test-Path -LiteralPath $childJsonPath -PathType Leaf) {
+    if ($childJsonPath -and (Test-Path -LiteralPath $childJsonPath -PathType Leaf)) {
       $child = Get-Content -Raw -LiteralPath $childJsonPath | ConvertFrom-Json
     }
     $status = if ($suiteError) { "RED" } else { ConvertTo-SuiteGreenStatus -SuiteResult $child }
@@ -516,7 +526,7 @@ if ($LASTEXITCODE -ne 0) {
 $suiteHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $suitePath).Hash
 $timestamp = Get-Date -Format "yyyyMMdd-HHmmss"
 $artifactSuiteName = $Suite -replace '[^A-Za-z0-9_.-]', '-'
-$artifactStem = "mgba-suite-$artifactSuiteName-$timestamp-$PID"
+$artifactStem = "mgba-suite-$artifactSuiteName-$timestamp-$invocationId"
 $resultPath = Join-Path $resultsDir "$artifactStem.txt"
 $jsonPath = Join-Path $resultsDir "$artifactStem.json"
 
