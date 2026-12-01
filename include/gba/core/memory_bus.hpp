@@ -238,7 +238,8 @@ class MemoryBus {
                                                  const WaitStateControl& waitcnt);
   [[nodiscard]] std::optional<std::uint8_t> read8(std::uint32_t address) const;
   [[nodiscard]] std::optional<std::uint16_t> read16(std::uint32_t address) const;
-  // Renderer hot path; retain read16 behavior for unaligned and other regions.
+  // Renderer hot path for physical VRAM and palette. CPU bus access also applies
+  // the mode-dependent VRAM mirror, which graphics fetches do not use.
   [[nodiscard]] std::optional<std::uint16_t> read_video16(std::uint32_t address) const {
     if ((address & 1U) == 0) {
       const AddressInfo info = classify(address);
@@ -323,6 +324,8 @@ class MemoryBus {
   bool open_bus_latch_valid_;
   MemoryBusIoCallbacks io_callbacks_;
 
+  [[nodiscard]] bool bitmap_video_mode() const;
+  [[nodiscard]] bool disabled_vram_mirror(std::uint32_t address) const;
   [[nodiscard]] static std::size_t save_size_for_type(GamePakSaveType type);
   [[nodiscard]] bool game_pak_save_supports_memory_aperture() const;
   [[nodiscard]] bool is_flash_save() const;

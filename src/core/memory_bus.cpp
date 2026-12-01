@@ -35,6 +35,11 @@ constexpr std::string_view kNoCashGbaDebugId = "no$gba ";
 constexpr std::uint32_t kNoCashGbaDebugOut = 0x04FFFA10;
 constexpr std::uint32_t kNoCashGbaDebugChar = 0x04FFFA1C;
 constexpr std::uint32_t kBankOffsetMask = 0x00FFFFFF;
+constexpr std::uint32_t kDisplayControlAddress = 0x04000000;
+constexpr std::uint32_t kVramBankMask = 0x1FFFF;
+constexpr std::uint32_t kTileObjectStart = 0x10000;
+constexpr std::uint32_t kBitmapObjectStart = 0x14000;
+constexpr std::uint32_t kBitmapObjectMirror = 0x1C000;
 constexpr std::uint8_t kGamePakRomBusWidthBits = 16;
 constexpr std::uint8_t kGamePakSaveBusWidthBits = 8;
 constexpr std::uint8_t kGamePakEepromBusWidthBits = 1;
@@ -275,6 +280,16 @@ MemoryAccessTiming MemoryBus::timing(std::uint32_t address, AccessWidth width,
   return timing(address, width);
 }
 
+bool MemoryBus::bitmap_video_mode() const {
+  return io_callbacks_.read16 != nullptr &&
+         (io_callbacks_.read16(io_callbacks_.context, kDisplayControlAddress).value_or(0) & 7U) >= 3U;
+}
+
+bool MemoryBus::disabled_vram_mirror(std::uint32_t address) const {
+  const std::uint32_t bank = address & kVramBankMask;
+  return bank >= kVramSize && bank < kBitmapObjectMirror && bitmap_video_mode();
+}
+
 std::optional<std::uint8_t> MemoryBus::read8(std::uint32_t address) const {
   if (address >= kNoCashGbaDebugIdStart &&
       address < kNoCashGbaDebugIdStart + kNoCashGbaDebugId.size()) {
@@ -294,7 +309,7 @@ std::optional<std::uint8_t> MemoryBus::read8(std::uint32_t address) const {
     case Region::palette:
       return palette_[info.offset];
     case Region::vram:
-      return vram_[info.offset];
+      return disabled_vram_mirror(address) ? 0 : vram_[info.offset];
     case Region::oam:
       return oam_[info.offset];
     case Region::bios:
@@ -363,6 +378,9 @@ std::optional<std::uint16_t> MemoryBus::read16(std::uint32_t address) const {
       return static_cast<std::uint16_t>(ewram_[info.offset]) |
              static_cast<std::uint16_t>(ewram_[info.offset + 1] << 8);
     case Region::vram:
+      if (disabled_vram_mirror(address)) {
+        return 0;
+      }
       return static_cast<std::uint16_t>(vram_[info.offset]) |
              static_cast<std::uint16_t>(vram_[info.offset + 1] << 8);
     case Region::palette:
@@ -437,6 +455,9 @@ std::optional<std::uint32_t> MemoryBus::read32(std::uint32_t address) const {
       return rotate_right(aligned_value, static_cast<std::uint8_t>((address & 0x3U) * 8U));
     }
     case Region::vram: {
+      if (disabled_vram_mirror(aligned_address)) {
+        return 0;
+      }
       const std::uint32_t aligned_value =
           static_cast<std::uint32_t>(vram_[info.offset]) |
           (static_cast<std::uint32_t>(vram_[info.offset + 1]) << 8) |
@@ -847,13 +868,15 @@ bool MemoryBus::write8(std::uint32_t address, std::uint8_t value) {
       palette_.at(info.offset & ~1U) = value;
       palette_.at((info.offset & ~1U) + 1U) = value;
       return true;
-    case Region::vram:
-      if (info.offset >= 0x10000U) {
+    case Region::vram: {
+      const std::uint32_t bank = address & kVramBankMask;
+      if (bank >= kTileObjectStart && (bank >= kBitmapObjectStart || !bitmap_video_mode())) {
         return true;
       }
       vram_.at(info.offset & ~1U) = value;
       vram_.at((info.offset & ~1U) + 1U) = value;
       return true;
+    }
     case Region::oam:
       return true;
     case Region::bios:
@@ -916,6 +939,9 @@ bool MemoryBus::write16(std::uint32_t address, std::uint16_t value) {
     return true;
   }
   if (b0.region == Region::vram && b1.region == Region::vram) {
+    if (disabled_vram_mirror(address)) {
+      return true;
+    }
     vram_.at(b0.offset) = static_cast<std::uint8_t>(value & 0xFFU);
     vram_.at(b1.offset) = static_cast<std::uint8_t>((value >> 8U) & 0xFFU);
     return true;
@@ -989,6 +1015,9 @@ bool MemoryBus::write32(std::uint32_t address, std::uint32_t value) {
   }
   if (b0.region == Region::vram && b1.region == Region::vram &&
       b2.region == Region::vram && b3.region == Region::vram) {
+    if (disabled_vram_mirror(address)) {
+      return true;
+    }
     vram_.at(b0.offset) = static_cast<std::uint8_t>(value & 0xFFU);
     vram_.at(b1.offset) = static_cast<std::uint8_t>((value >> 8U) & 0xFFU);
     vram_.at(b2.offset) = static_cast<std::uint8_t>((value >> 16U) & 0xFFU);
