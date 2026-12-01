@@ -5,6 +5,12 @@ on:
   pull_request:
     paths:
       - .github/workflows/public-conformance.yml
+      - include/gba/**
+      - src/core/**
+      - tools/mgba-suite-runner.cpp
+      - tools/run-mgba-suite.ps1
+      - tools/run-video-suite-all.ps1
+      - tools/video-oracle-gate.psm1
 
 permissions:
   contents: read
@@ -39,12 +45,15 @@ jobs:
         if: ${{ !cancelled() }}
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $false
           $output = @(pwsh -NoProfile -File ./tools/run-video-suite-all.ps1 -MaxSteps 1)
           $exitCode = $LASTEXITCODE
           $output | Write-Output
-          if ($exitCode -ne 1 -or $output -notcontains "run-video-suite-all: RED (0/7)") {
-              throw "One-step video control did not complete with RED 0/7"
+          $stepLimits = @($output | Where-Object { $_ -match "RED \(video oracle runner_stop_reason=max_steps, expected video_probe\)$" })
+          if ($exitCode -ne 1 -or $output -notcontains "run-video-suite-all: RED (0/7)" -or $stepLimits.Count -ne 7) {
+              throw "One-step control must execute all seven views and reject each at the step limit"
           }
+          exit 0
       - name: Timed video comparisons
         if: ${{ !cancelled() }}
         shell: pwsh
