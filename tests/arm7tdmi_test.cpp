@@ -1157,6 +1157,27 @@ int main() {
          "Thumb LDMIA loads DMA-driven open bus when present");
   expect(thumb_latched_bus_cpu.register_value(3) == 0x10000004,
          "Thumb LDMIA latched-bus read writes back base");
+
+  // EWRAM, palette and VRAM drive the same 16-bit Thumb prefetch bus as ROM.
+  for (const std::uint32_t region : {0x02000000U, 0x05000000U, 0x06000000U}) {
+    for (const std::uint32_t alignment : {0U, 2U}) {
+      const std::uint32_t pc = region + alignment;
+      expect(thumb_memory.write16(pc + 2U, 0x673F), "seed earlier Thumb pipeline halfword");
+      expect(thumb_memory.write16(pc + 4U, 0xC197), "seed current Thumb pipeline halfword");
+      expect(thumb_memory.write16(pc + 6U, 0x2F38), "seed later Thumb pipeline halfword");
+      thumb_open_bus_cpu.set_register(Arm7tdmi::kPc, pc);
+      thumb_open_bus_cpu.set_register(0, 0x040000EEU);
+      expect(thumb_open_bus_cpu.execute_thumb(0x8801, thumb_memory) == ExecuteStatus::executed &&
+                 thumb_open_bus_cpu.register_value(1) == 0xC197,
+             "Thumb LDRH open bus uses PC+4 for both instruction alignments");
+      thumb_open_bus_cpu.set_register(Arm7tdmi::kPc, pc);
+      thumb_open_bus_cpu.set_register(0, 0x040000EFU);
+      expect(thumb_open_bus_cpu.execute_thumb(0x7801, thumb_memory) == ExecuteStatus::executed &&
+                 thumb_open_bus_cpu.register_value(1) == 0xC1,
+             "Thumb LDRB open bus selects the addressed byte of PC+4");
+    }
+  }
+
   thumb_cpu.set_register(13, 0x03000100);
   thumb_cpu.set_register(0, 0xAAAA0000);
   thumb_cpu.set_register(1, 0xBBBB1111);

@@ -902,7 +902,23 @@ mirrored_oam_cross_rom_block_load_elapsed_cycles(
 
 [[nodiscard]] std::optional<std::uint32_t> read_thumb_pipeline_open_bus_word(
     const MemoryBus& memory, std::uint32_t pc) {
-  return memory.read32(pc + 4U);
+  const std::uint32_t prefetch_address = pc + 4U;
+  switch (MemoryBus::classify(prefetch_address).region) {
+    case Region::ewram:
+    case Region::palette:
+    case Region::vram:
+    case Region::game_pak_rom: {
+      // On these 16-bit buses the latest Thumb fetch drives both lanes.
+      // Reading a full word at PC+4 can instead select an adjacent opcode.
+      const auto half = memory.read16(prefetch_address);
+      if (!half.has_value()) {
+        return std::nullopt;
+      }
+      return static_cast<std::uint32_t>(*half) | (static_cast<std::uint32_t>(*half) << 16U);
+    }
+    default:
+      return memory.read32(prefetch_address);
+  }
 }
 
 [[nodiscard]] std::optional<std::uint8_t> read8_or_arm_pipeline_open_bus(
@@ -951,12 +967,6 @@ mirrored_oam_cross_rom_block_load_elapsed_cycles(
   const std::optional<std::uint16_t> value = memory.read16(address);
   if (value.has_value()) {
     return value;
-  }
-  const std::uint32_t prefetch_address = pc + 4U;
-  if (MemoryBus::classify(prefetch_address).region == Region::game_pak_rom) {
-    // The Game Pak fetches one Thumb halfword at a time. A rotated 32-bit
-    // memory read can put the earlier instruction in the selected lane.
-    return memory.read16(prefetch_address);
   }
   const std::optional<std::uint32_t> open_bus =
       read_thumb_pipeline_open_bus_word(memory, pc);
