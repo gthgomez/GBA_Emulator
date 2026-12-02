@@ -289,6 +289,26 @@ int main() {
                    PpuTiming::kHblankFlagCycles + wake.step->devices.triggered_dma.bus_cycles + 1,
            "DMA completion wakes Halt as soon as the HBlank transfer releases the bus");
   }
+  {
+    auto timer_during_dma = std::make_unique<CoreSession>();
+    timer_during_dma->configure_for_game_boot();
+    timer_during_dma->interrupts().write_interrupt_enable(
+        1U << static_cast<unsigned>(InterruptSource::timer0));
+    (void)timer_during_dma->scheduler().advance_devices(PpuTiming::kHblankFlagCycles - 5);
+    timer_during_dma->dma().write_source(0, 0x02000000);
+    timer_during_dma->dma().write_destination(0, 0x03000000);
+    timer_during_dma->dma().write_word_count(0, 64);
+    timer_during_dma->dma().write_control(0, 0xA000);  // HBlank, no DMA IRQ.
+    timer_during_dma->timers().write_reload(0, 0xFF80);
+    timer_during_dma->timers().write_control(0, 0x00C0);  // Interrupt during the transfer.
+    timer_during_dma->scheduler().halt_until_interrupt();
+    const auto start = timer_during_dma->scheduler().scheduler_cycles();
+    const auto wake = timer_during_dma->step();
+    expect(wake.step && wake.step->devices.triggered_dma.bus_cycles > 128 &&
+               timer_during_dma->scheduler().scheduler_cycles() ==
+                   start + 5 + wake.step->devices.triggered_dma.bus_cycles + 1,
+           "Halt returns the unused polling interval after an IRQ during unrelated DMA");
+  }
   auto sound_wake = std::make_unique<CoreSession>();
   sound_wake->configure_for_game_boot();
   sound_wake->apu().write_soundcnt_x(0x0080);

@@ -3061,40 +3061,23 @@ std::uint32_t CoreScheduler::intr_wait_timer_horizon_cycles(std::uint16_t mask) 
   // A watched timer flag (direct or cascade-fed) can only assert after an
   // overflow of some enabled free-running timer at or below it in the cascade
   // chain, so the earliest such root overflow bounds every watched source.
-  bool has_root[Timers::kTimerCount] = {};
-  std::uint32_t earliest_root = kIntrWaitCoarseBatchCycles;
+  std::uint32_t earliest = kIntrWaitCoarseBatchCycles;
+  std::uint32_t root_distance = kIntrWaitCoarseBatchCycles;
   for (std::uint8_t timer = 0; timer < Timers::kTimerCount; ++timer) {
-    if (!timers_.enabled(timer) || timers_.count_up(timer)) {
-      continue;
+    if (!timers_.enabled(timer)) {
+      root_distance = kIntrWaitCoarseBatchCycles;
+    } else if (!timers_.count_up(timer)) {
+      const auto first_tick = timers_.cycles_until_next_prescaler_tick(timer);
+      const auto remaining = 0xFFFFU - static_cast<std::uint32_t>(timers_.counter(timer));
+      const std::uint64_t distance = first_tick +
+          static_cast<std::uint64_t>(remaining) * timers_.prescaler_divisor(timer);
+      root_distance = static_cast<std::uint32_t>(
+          std::clamp<std::uint64_t>(distance, 1, kIntrWaitCoarseBatchCycles));
     }
-    has_root[timer] = true;
-    const std::uint32_t cycles_until_tick =
-        timers_.cycles_until_next_prescaler_tick(timer);
-    const std::uint32_t ticks_to_overflow =
-        0x10000U - static_cast<std::uint32_t>(timers_.counter(timer));
-    const std::uint64_t distance =
-        static_cast<std::uint64_t>(cycles_until_tick) +
-        static_cast<std::uint64_t>(ticks_to_overflow - 1U) *
-            timers_.prescaler_divisor(timer);
-    earliest_root = std::min<std::uint32_t>(
-        earliest_root,
-        static_cast<std::uint32_t>(std::min<std::uint64_t>(
-            distance, std::numeric_limits<std::uint32_t>::max())));
+    const auto bit = 1U << (static_cast<unsigned>(InterruptSource::timer0) + timer);
+    if ((mask & bit) != 0) earliest = std::min(earliest, root_distance);
   }
-  for (std::uint8_t timer = 0; timer < Timers::kTimerCount; ++timer) {
-    const std::uint16_t timer_bit = static_cast<std::uint16_t>(
-        1U << (static_cast<std::uint8_t>(InterruptSource::timer0) + timer));
-    if ((mask & timer_bit) == 0) {
-      continue;
-    }
-    for (std::uint8_t root = 0; root <= timer; ++root) {
-      if (has_root[root]) {
-        return std::min(kIntrWaitCoarseBatchCycles,
-                        std::max(earliest_root, 1U));
-      }
-    }
-  }
-  return kIntrWaitCoarseBatchCycles;
+  return earliest;
 }
 
 std::uint32_t CoreScheduler::intr_wait_serial_horizon_cycles(
@@ -3114,10 +3097,12 @@ std::uint32_t CoreScheduler::intr_wait_batch_cycles(std::uint16_t mask) const {
   std::uint16_t dma_edges = 0;
   std::uint16_t timer_mask = mask;
   std::uint32_t immediate = kIntrWaitCoarseBatchCycles;
-  if ((mask & 0x0F00U) != 0) {
+  // Even a transfer with DMA IRQ disabled can hold the bus over a watched
+  // timer or serial interrupt. Stop the idle interval at its start so the
+  // CPU can check IE & IF immediately after bus ownership returns.
+  if (mask != 0) {
     for (std::size_t channel = 0; channel < DmaController::kChannelCount; ++channel) {
-      if ((mask & (0x0100U << channel)) == 0 || !dma_.enabled(channel) ||
-          !dma_.irq_on_completion(channel)) continue;
+      if (!dma_.enabled(channel)) continue;
       switch (dma_.start_timing(channel)) {
         case DmaStartTiming::hblank: dma_edges |= 0x0002; break;
         case DmaStartTiming::vblank: dma_edges |= 0x0001; break;

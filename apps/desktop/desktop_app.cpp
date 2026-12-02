@@ -912,12 +912,21 @@ void DesktopApp::push_audio() {
     return;
   }
   if (queued / frame_bytes >= static_cast<int>(kAudioBackpressureFrames)) {
-    // Keep buffered time bounded when the device stalls or the user fast-forwards.
-    if (!SDL_ClearAudioStream(audio_stream_)) {
+    // The consumer can drain the stream between the cheap poll and this
+    // exceptional reset. Measure and discard the same source bytes.
+    if (!SDL_LockAudioStream(audio_stream_)) {
+      report_audio_error("lock backlog");
+      return;
+    }
+    const int current = SDL_GetAudioStreamQueued(audio_stream_);
+    const bool discard = current / frame_bytes >= static_cast<int>(kAudioBackpressureFrames);
+    const bool cleared = !discard || SDL_ClearAudioStream(audio_stream_);
+    if (discard && cleared) stats_.audio_dropped_frames += static_cast<unsigned>(current / frame_bytes);
+    const bool unlocked = SDL_UnlockAudioStream(audio_stream_);
+    if (current < 0 || !cleared || !unlocked) {
       report_audio_error("clear backlog");
       return;
     }
-    stats_.audio_dropped_frames += static_cast<unsigned>(queued / frame_bytes);
   } else if (available == 0) {
     ++stats_.audio_empty_polls;
     const bool recovering = audio_playing_.load(std::memory_order_relaxed);
@@ -1036,6 +1045,7 @@ int DesktopApp::run() {
     }
     if (quit_requested_) {
       quit_requested_ = false;
+      audio_playing_.store(false, std::memory_order_relaxed);
       if (!session_loaded_ || flush_cartridge_save(true)) {
         break;
       }
@@ -1053,7 +1063,6 @@ int DesktopApp::run() {
           2, buttons, nullptr,
       };
       int choice = 0;
-      audio_playing_.store(false, std::memory_order_relaxed);
       if (SDL_ShowMessageBox(&warning, &choice)) {
         if (choice == 1) {
           return 3;
@@ -1138,6 +1147,7 @@ int DesktopApp::run() {
     }
   }
 
+  audio_playing_.store(false, std::memory_order_relaxed);
   const auto perf_end = Clock::now();
   if (session_loaded_ && !flush_cartridge_save(true)) {
     std::cerr << "gba-desktop: exiting with unsaved cartridge progress: "
