@@ -275,11 +275,11 @@ int main() {
   expect(memory.read32(0x03000000).value_or(0) == 0,
          "immediate DMA leaves destination untouched during startup delay");
   const auto started_dma = scheduler.advance_devices(2);
-  expect(started_dma.triggered_dma.channels_executed == 1,
+  expect(started_dma.immediate_dma.channels_executed == 1,
          "scheduler starts immediate DMA at the three-cycle edge");
-  expect(started_dma.triggered_dma.units_transferred == 1,
+  expect(started_dma.immediate_dma.units_transferred == 1,
          "scheduler reports immediate DMA transfer units");
-  expect(started_dma.triggered_dma.bus_cycles == 9,
+  expect(started_dma.immediate_dma.bus_cycles == 9,
          "scheduler reports immediate DMA bus occupancy");
   expect(scheduler.scheduler_cycles() == 12,
          "scheduler advances global cycles through startup and DMA bus occupancy");

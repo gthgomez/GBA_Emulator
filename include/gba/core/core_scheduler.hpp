@@ -27,6 +27,7 @@ struct CoreDeviceTickResult {
   std::uint32_t apu_timer_events = 0;
   DirectSoundTimerResult last_direct_sound = {};
   DmaRunResult triggered_dma = {};
+  DmaRunResult immediate_dma = {};
 };
 
 // Presentation only: not part of CoreSchedulerState or a guest save state.
@@ -240,7 +241,8 @@ class CoreScheduler {
                                                  bool& sequential,
                                                  bool& prefetch_enabled,
                                                  bool& prefetch_hit,
-                                                 bool& boundary_forced_nonsequential);
+                                                 bool& boundary_forced_nonsequential,
+                                                 DmaRunResult* immediate_dma = nullptr);
   void refill_prefetch_after_step(std::uint32_t fetch_address, std::uint8_t width_bytes,
                                   const CoreSchedulerStepResult& step,
                                   std::uint32_t extra_refill_cycles = 0);

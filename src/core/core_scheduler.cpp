@@ -884,6 +884,21 @@ void merge_device_ticks(CoreDeviceTickResult& target,
   target.triggered_dma.bus_cycles += source.triggered_dma.bus_cycles;
   target.triggered_dma.unsupported_request =
        target.triggered_dma.unsupported_request || source.triggered_dma.unsupported_request;
+  target.immediate_dma.channels_executed = static_cast<std::uint8_t>(
+      std::min<std::uint32_t>(255U, target.immediate_dma.channels_executed +
+                                        source.immediate_dma.channels_executed));
+  target.immediate_dma.units_transferred += source.immediate_dma.units_transferred;
+  target.immediate_dma.bus_cycles += source.immediate_dma.bus_cycles;
+  target.immediate_dma.unsupported_request =
+      target.immediate_dma.unsupported_request || source.immediate_dma.unsupported_request;
+}
+
+void merge_dma_results(DmaRunResult& target, const DmaRunResult& source) {
+  target.channels_executed = static_cast<std::uint8_t>(
+      std::min<std::uint32_t>(255U, target.channels_executed + source.channels_executed));
+  target.units_transferred += source.units_transferred;
+  target.bus_cycles += source.bus_cycles;
+  target.unsupported_request = target.unsupported_request || source.unsupported_request;
 }
 
 [[nodiscard]] constexpr bool game_pak_rom_address(std::uint32_t address) {
@@ -1560,13 +1575,16 @@ CoreDeviceTickResult CoreScheduler::advance_devices(std::uint32_t cycles) {
   std::uint32_t apu_timer_events = 0;
   DirectSoundTimerResult last_direct_sound{};
   DmaRunResult total_dma_result{0, 0, false, 0};
+  DmaRunResult triggered_dma_result{0, 0, false, 0};
+  DmaRunResult immediate_dma_result{0, 0, false, 0};
   std::uint32_t cpu_remaining = cycles;
   std::uint32_t dma_remaining = 0;
   std::uint32_t elapsed = 0;
   std::uint64_t dma_chain_budget = 0;
   std::uint64_t dma_chain_generated = 0;
   bool allow_new_dma = true;
-  const auto accumulate_dma = [&](const DmaRunResult& event_result) {
+  const auto accumulate_dma = [&](const DmaRunResult& event_result,
+                                  bool immediate = false) {
     total_dma_result.channels_executed = static_cast<std::uint8_t>(
         std::min<std::uint32_t>(255U, total_dma_result.channels_executed +
                                           event_result.channels_executed));
@@ -1574,6 +1592,8 @@ CoreDeviceTickResult CoreScheduler::advance_devices(std::uint32_t cycles) {
     total_dma_result.bus_cycles += event_result.bus_cycles;
     total_dma_result.unsupported_request =
         total_dma_result.unsupported_request || event_result.unsupported_request;
+    merge_dma_results(immediate ? immediate_dma_result : triggered_dma_result,
+                      event_result);
     dma_remaining += event_result.bus_cycles;
   };
   const auto consume_direct_sound_timer = [&](std::uint8_t timer_index,
@@ -1642,7 +1662,7 @@ CoreDeviceTickResult CoreScheduler::advance_devices(std::uint32_t cycles) {
         !dma_interval && dma_.immediate_pending() &&
         dma_.advance_immediate_start_delay(interval);
     if (immediate_dma_became_ready && allow_new_dma) {
-      accumulate_dma(run_ready_immediate_dma());
+      accumulate_dma(run_ready_immediate_dma(), true);
     }
     // Most instruction intervals cannot trigger DMA. Keep their path free of
     // event-queue accounting while still ticking every device above/below.
@@ -1741,7 +1761,8 @@ CoreDeviceTickResult CoreScheduler::advance_devices(std::uint32_t cycles) {
       update_auto_irq_latency(cycles_after_event);
     }
   }
-  return {cycles, apu_frame_step, apu_timer_events, last_direct_sound, total_dma_result};
+  return {cycles, apu_frame_step, apu_timer_events, last_direct_sound,
+          triggered_dma_result, immediate_dma_result};
 }
 
 DmaRunResult CoreScheduler::run_immediate_dma() {
@@ -1932,7 +1953,8 @@ CoreSchedulerStepResult CoreScheduler::step_arm(
         reset_auto_irq_latency();
         const ArmStepResult irq_step{ExecuteStatus::executed, pre_access_cycles,
                                      cpu_.elapsed_cycles(), false, false};
-        return {irq_step, devices, {}, true, scheduler_cycles_, data_access_trace};
+        return {irq_step, devices, devices.immediate_dma, true, scheduler_cycles_,
+                data_access_trace};
       }
     }
   }
@@ -2022,7 +2044,8 @@ CoreSchedulerStepResult CoreScheduler::step_arm(
   if (data_access.has_value() && devices.triggered_dma.channels_executed == 0) {
     memory_.clear_open_bus_latch();
   }
-  return {cpu_step, devices, dma_result, irq_serviced, scheduler_cycles_,
+  merge_dma_results(devices.immediate_dma, dma_result);
+  return {cpu_step, devices, devices.immediate_dma, irq_serviced, scheduler_cycles_,
           data_access_trace};
 }
 
@@ -2162,7 +2185,8 @@ CoreSchedulerStepResult CoreScheduler::step_thumb(
         reset_auto_irq_latency();
         const ArmStepResult irq_step{ExecuteStatus::executed, pre_access_cycles,
                                      cpu_.elapsed_cycles(), false, false};
-        return {irq_step, devices, {}, true, scheduler_cycles_, data_access_trace};
+        return {irq_step, devices, devices.immediate_dma, true, scheduler_cycles_,
+                data_access_trace};
       }
     }
   }
@@ -2256,7 +2280,8 @@ CoreSchedulerStepResult CoreScheduler::step_thumb(
   if (data_access.has_value() && devices.triggered_dma.channels_executed == 0) {
     memory_.clear_open_bus_latch();
   }
-  return {cpu_step, devices, dma_result, irq_serviced, scheduler_cycles_,
+  merge_dma_results(devices.immediate_dma, dma_result);
+  return {cpu_step, devices, devices.immediate_dma, irq_serviced, scheduler_cycles_,
           data_access_trace};
 }
 
@@ -2266,7 +2291,8 @@ std::uint32_t CoreScheduler::apply_fetch_timing(std::uint32_t fetch_address,
                                                 bool& sequential,
                                                 bool& prefetch_enabled,
                                                 bool& prefetch_hit,
-                                                bool& boundary_forced_nonsequential) {
+                                                bool& boundary_forced_nonsequential,
+                                                DmaRunResult* immediate_dma) {
   timing_applied = false;
   sequential = false;
   prefetch_enabled = false;
@@ -2298,7 +2324,10 @@ std::uint32_t CoreScheduler::apply_fetch_timing(std::uint32_t fetch_address,
         timing.nonsequential > 0 ? timing.nonsequential - 1U : 0U;
     timing_applied = cycles != 0;
     if (timing_applied) {
-      [[maybe_unused]] const CoreDeviceTickResult devices = advance_devices(cycles);
+      const CoreDeviceTickResult devices = advance_devices(cycles);
+      if (immediate_dma != nullptr) {
+        merge_dma_results(*immediate_dma, devices.immediate_dma);
+      }
     }
     return cycles;
   }
@@ -2360,7 +2389,10 @@ std::uint32_t CoreScheduler::apply_fetch_timing(std::uint32_t fetch_address,
   }
   timing_applied = cycles != 0;
   if (timing_applied) {
-    [[maybe_unused]] const CoreDeviceTickResult devices = advance_devices(cycles);
+    const CoreDeviceTickResult devices = advance_devices(cycles);
+    if (immediate_dma != nullptr) {
+      merge_dma_results(*immediate_dma, devices.immediate_dma);
+    }
   }
 
   last_fetch_address_ = fetch_address;
@@ -2519,9 +2551,10 @@ std::optional<CoreSchedulerStepResult> CoreScheduler::advance_hle_work() {
   const auto dma = run_ready_immediate_dma();
   if (dma.bus_cycles != 0) devices = advance_devices(dma.bus_cycles);
   const auto result = [&](std::uint32_t cycles, bool irq_serviced) {
+    merge_dma_results(devices.immediate_dma, dma);
     return CoreSchedulerStepResult{
         {ExecuteStatus::executed, cycles, cpu_.elapsed_cycles(), false, false},
-        devices, dma, irq_serviced, scheduler_cycles_, std::nullopt};
+        devices, devices.immediate_dma, irq_serviced, scheduler_cycles_, std::nullopt};
   };
   // Return control to the host at a frame boundary reached during DMA.
   if (scheduler_cycles_ / PpuTiming::kCyclesPerFrame != frame_before_dma) {
@@ -3250,6 +3283,8 @@ CoreSchedulerFetchStepResult CoreScheduler::step_arm_from_pc() {
             true, false, false, false, false, false, 0, false};
   }
 
+  DmaRunResult fetch_immediate_dma{0, 0, false, 0};
+
   if (waitcnt_ == nullptr &&
       arm_immediate_data_processing_without_pc_write(instruction.value()) &&
       !immediate_dma_pending(dma_) &&
@@ -3264,6 +3299,8 @@ CoreSchedulerFetchStepResult CoreScheduler::step_arm_from_pc() {
     if (should_advance_pc) {
       cpu_.set_register(Arm7tdmi::kPc, fetch_address + 4U);
     }
+    merge_dma_results(step.devices.immediate_dma, fetch_immediate_dma);
+    step.immediate_dma = step.devices.immediate_dma;
     return {CoreInstructionSet::arm, 4, fetch_address, instruction, step, 0,
             false, should_advance_pc, false, false, false, false, 0, false};
   }
@@ -3275,7 +3312,7 @@ CoreSchedulerFetchStepResult CoreScheduler::step_arm_from_pc() {
   bool boundary_forced_nonsequential = false;
   const std::uint32_t fetch_cycles = apply_fetch_timing(
       fetch_address, 4, fetch_timing_applied, fetch_sequential, prefetch_enabled,
-      prefetch_hit, boundary_forced_nonsequential);
+      prefetch_hit, boundary_forced_nonsequential, &fetch_immediate_dma);
   const bool simple_immediate_data_processing =
       arm_immediate_data_processing_without_pc_write(instruction.value());
   const std::optional<ArmElapsedCycleEstimate> elapsed_override =
@@ -3308,6 +3345,8 @@ CoreSchedulerFetchStepResult CoreScheduler::step_arm_from_pc() {
     } else {
       reset_fetch_timing_sequence();
     }
+    merge_dma_results(step.devices.immediate_dma, fetch_immediate_dma);
+    step.immediate_dma = step.devices.immediate_dma;
 
     return {CoreInstructionSet::arm, 4, fetch_address, instruction, step,
             fetch_cycles, false, should_advance_pc, fetch_timing_applied,
@@ -3382,6 +3421,8 @@ CoreSchedulerFetchStepResult CoreScheduler::step_arm_from_pc() {
       prefetch_buffer_halfwords_ = 1;
     }
   }
+  merge_dma_results(step.devices.immediate_dma, fetch_immediate_dma);
+  step.immediate_dma = step.devices.immediate_dma;
 
   return {CoreInstructionSet::arm, 4, fetch_address, instruction, step, fetch_cycles,
           false, should_advance_pc, fetch_timing_applied, fetch_sequential,
@@ -3476,6 +3517,7 @@ CoreSchedulerFetchStepResult CoreScheduler::step_from_pc() {
             0, false, should_advance_pc, false, false, false, false, 0, false};
   }
 
+  DmaRunResult fetch_immediate_dma{0, 0, false, 0};
   bool fetch_timing_applied = false;
   bool fetch_sequential = false;
   bool prefetch_enabled = false;
@@ -3487,7 +3529,7 @@ CoreSchedulerFetchStepResult CoreScheduler::step_from_pc() {
   if (has_waitcnt) {
     fetch_cycles = apply_fetch_timing(
         fetch_address, 2, fetch_timing_applied, fetch_sequential, prefetch_enabled,
-        prefetch_hit, boundary_forced_nonsequential);
+        prefetch_hit, boundary_forced_nonsequential, &fetch_immediate_dma);
     prefetch_internal_load_overlap =
         should_overlap_thumb_internal_data_load(fetch_address, waitcnt_, cpu_,
                                                 instruction.value(), fetch_cycles);
@@ -3686,6 +3728,8 @@ CoreSchedulerFetchStepResult CoreScheduler::step_from_pc() {
     previous_thumb_internal_load_ =
         data_region == Region::ewram || data_region == Region::iwram;
   }
+  merge_dma_results(step.devices.immediate_dma, fetch_immediate_dma);
+  step.immediate_dma = step.devices.immediate_dma;
 
   return {CoreInstructionSet::thumb, 2, fetch_address, instruction.value(), step,
           fetch_cycles, false, should_advance_pc, fetch_timing_applied,
