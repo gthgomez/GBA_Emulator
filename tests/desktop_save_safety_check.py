@@ -71,6 +71,44 @@ def managed_save_safety(host, root, rom):
     require(second.read_bytes()[:1] == b"\x00", "other ROM's save changed")
 
 
+def competing_first_write(host, root, rom):
+    saves = root / "competing"
+    saves.mkdir()
+    raw = saves / f"{rom.name}.sav"
+    legacy = b"\x6A" * 32768
+    raw.write_bytes(legacy)
+    target = saves / f"{hashlib.sha256(rom.read_bytes()).hexdigest()}.sram32k.sav"
+    log = root / "competing.log"
+    with log.open("w") as stderr, subprocess.Popen(
+            [host, "--rom", rom, "--save-directory", saves, "--quit-after", "240"],
+            stderr=stderr) as process:
+        wait_for_log(process, log, "legacy raw save at")
+        imported = run(host, "--rom", rom, "--save-directory", saves, "--import-save", raw,
+                       "--quit-after", 2)
+        require(imported.returncode == 0 and "imported and verified cartridge save" in imported.stderr,
+                imported.stderr)
+        require(process.wait(timeout=10) == 3 and "destination must be writable and unused" in log.read_text(),
+                "the concurrent first writer did not report the now occupied slot")
+    require(target.read_bytes() == b"\x6B" + legacy[1:] and raw.read_bytes() == legacy,
+            "the concurrent first writer replaced the imported save")
+
+
+def legacy_import_after_visit(host, root, idle_rom):
+    saves = root / "legacy-after-visit"
+    saves.mkdir()
+    raw = saves / f"{idle_rom.name}.sav"
+    legacy = b"\x42" * 32768
+    raw.write_bytes(legacy)
+    options = ["--rom", idle_rom, "--save-type", "sram32k", "--save-directory", saves, "--quit-after", 2]
+    visit = run(host, *options)
+    require(visit.returncode == 0 and "legacy raw save at" in visit.stderr, visit.stderr)
+    require(list(saves.glob("*.sav")) == [raw], "an unchanged visit filled the migration slot")
+    imported = run(host, *options, "--import-save", raw)
+    destination = saves / f"{hashlib.sha256(idle_rom.read_bytes()).hexdigest()}.sram32k.sav"
+    require(imported.returncode == 0 and destination.read_bytes() == legacy and raw.read_bytes() == legacy,
+            imported.stderr)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--exe", required=True, type=Path)
@@ -86,6 +124,7 @@ def main():
         subprocess.run([sys.executable, generator, "--kind", "sram", "--output", rom],
                        check=True, capture_output=True, timeout=10)
         managed_save_safety(host, root, rom)
+        competing_first_write(host, root, rom)
         file_at_directory = root / "no-directory"
         file_at_directory.write_bytes(b"keep this file")
         failed = run(host, "--rom", rom, "--save-directory", file_at_directory,
@@ -125,6 +164,7 @@ def main():
         replacement = root / "replacement.gba"
         subprocess.run([sys.executable, generator, "--kind", "video", "--output", replacement],
                        check=True, capture_output=True, timeout=10)
+        legacy_import_after_visit(host, root, replacement)
         active = root / "active.gba"
         active.write_bytes(rom.read_bytes())
         active_save = root / "active.gba.sav"

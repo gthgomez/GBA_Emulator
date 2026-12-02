@@ -18,6 +18,13 @@
 #include <system_error>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace gba::desktop::persistence {
 
 // Narrow path strings crossing this API are UTF-8. SDL hands the host UTF-8
@@ -96,11 +103,11 @@ inline std::vector<std::uint8_t> read_checkpoint(const std::string& path) {
   return read_binary_file(path);
 }
 
-// Stage in a unique directory on the destination filesystem and commit with
-// one rename. An interrupted process can leave staging debris, while the live
-// file always retains a complete payload. No power-loss durability is implied.
 enum class ExistingFile { replace, preserve };
 
+// Stage in a unique directory on the destination filesystem and publish a
+// complete file. The preserve mode refuses an existing destination atomically.
+// An interrupted process can leave debris, but the live file is never partial.
 inline bool write_file_atomic(const std::string& path,
                               const std::vector<std::uint8_t>& bytes,
                               ExistingFile existing = ExistingFile::replace) {
@@ -142,12 +149,16 @@ inline bool write_file_atomic(const std::string& path,
   bool written = false;
   if (out) {
     if (existing == ExistingFile::preserve) {
-      // Publish a complete file without overwriting a competing creator.
+#ifdef _WIN32
+      written = ::MoveFileExW(temp.c_str(), target.c_str(), 0) != 0;
+#else
       fs::create_hard_link(temp, target, ec);
+      written = !ec;
+#endif
     } else {
       fs::rename(temp, target, ec);
+      written = !ec;
     }
-    written = !ec;
   }
   std::error_code ignored;
   fs::remove(temp, ignored);

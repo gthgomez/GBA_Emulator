@@ -162,6 +162,8 @@ class DesktopApp {
   bool cartridge_save_enabled_ = false;
   bool retry_cartridge_save_enable_ = false;
   bool cartridge_save_initialized_on_disk_ = false;
+  bool rejected_cartridge_save_preserved_ = false;
+  bool legacy_cartridge_save_available_ = false;
   std::vector<std::uint8_t> cartridge_save_snapshot_;
   std::uint32_t frames_since_save_flush_ = 0;
   Clock::time_point next_frame_deadline_{};

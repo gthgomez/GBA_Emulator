@@ -106,7 +106,12 @@ so no button stays stuck.
   Select the save for the exact ROM. Raw files carry no ROM identity. The
   importer checks the selected backup hardware's length, stages a complete
   copy, creates it without replacing an existing slot and verifies readback.
-  This import requires a filesystem that supports same-volume hard links.
+  First writes to unused slots use a same-volume Windows move or a hard link
+  on POSIX with exclusive destination creation. Concurrent first writers
+  cannot replace each other's data.
+  An unchanged session leaves a legacy migration slot empty. If a new game
+  has written progress to the managed slot, choose a separate save directory
+  to import the legacy copy and retain both histories.
   Take a copy of the `.sav` after quitting to export it. Use `--load-state`
   with the explicit path to open a legacy checkpoint from a flat directory.
 - Save states use `.state1` etc. (core `SaveStateCodec` v7 format). Because
