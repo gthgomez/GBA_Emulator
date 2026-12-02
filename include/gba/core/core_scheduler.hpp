@@ -273,7 +273,6 @@ class CoreScheduler {
       std::uint16_t instruction, std::uint32_t fetch_address);
   [[nodiscard]] ArmStepResult execute_hle_swi(BiosSwiCall call,
                                               std::uint32_t fetch_address);
-  [[nodiscard]] bool wait_for_interrupt_mask(std::uint16_t mask, bool discard_old_flags);
   // Returns nullopt on failure, otherwise the device cycles already consumed
   // by chunked advancement during the copy (deducted from the SWI's charged
   // cycles to preserve final-cycle totals).

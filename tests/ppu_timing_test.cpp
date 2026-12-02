@@ -17,8 +17,8 @@ int main() {
   static_assert(PpuTiming::kVisibleLines == 160, "GBA visible lines are fixed");
   static_assert(PpuTiming::kTotalLines == 228, "GBA total lines are fixed");
   static_assert(PpuTiming::kVisibleCycles == 960, "GBA visible scanline cycles are fixed");
-  static_assert(PpuTiming::kHblankFlagCycles == 1004,
-                "DISPSTAT HBlank flag asserts after 1004 cycles per scanline");
+  static_assert(PpuTiming::kHblankFlagCycles == 1006,
+                "DISPSTAT HBlank flag asserts after 1006 cycles per scanline");
   static_assert(PpuTiming::kHblankCycles == 272, "GBA HBlank cycles are fixed");
   static_assert(PpuTiming::kCyclesPerLine == 1232, "GBA scanline cycles are fixed");
   static_assert(PpuTiming::kCyclesPerFrame == 280896, "GBA frame cycles are fixed");

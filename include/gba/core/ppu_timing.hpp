@@ -28,10 +28,8 @@ class PpuTiming {
   static constexpr std::uint16_t kVblankLines = 68;
   static constexpr std::uint16_t kTotalLines = kVisibleLines + kVblankLines;
   static constexpr std::uint16_t kVisibleCycles = 960;
-  // Hardware-calibrated: DISPSTAT HBlank flag and the HBlank IRQ/DMA event
-  // assert at cycle 1004 of each line (mGBA misc-edge "H-blank bit start"
-  // measures flag-high = 228 cycles per 1232-cycle line).
-  static constexpr std::uint16_t kHblankFlagCycles = 1004;
+  // DISPSTAT remains low beyond the 960 visible pixel cycles (GBATEK, DISPSTAT).
+  static constexpr std::uint16_t kHblankFlagCycles = 1006;
   static constexpr std::uint16_t kHblankCycles = 272;
   static constexpr std::uint16_t kCyclesPerLine = kVisibleCycles + kHblankCycles;
   static constexpr std::uint32_t kCyclesPerFrame =

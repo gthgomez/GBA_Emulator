@@ -198,18 +198,13 @@ int main() {
       hblank_halt_before->step();
   expect(hblank_halt_before_step.step->cpu_step.status == ExecuteStatus::executed,
          "HBlank Halt-HLE before event executes");
-  // Provenance: elapsed 93 = Thumb ROM fetch latency under the standard
-  // WAITCNT setting plus BiosHleConstants::kHblankHaltReturnCycles (83, the
-  // uniform wake-return latency from commit 56fbcbe's GBA_DEBUG_HALT traces:
-  // entries at line-cycle 544/1116 both returned after 83 cycles).
-  expect(hblank_halt_before_step.step->cpu_step.elapsed_cycles == 93,
-         "HBlank Halt-HLE before raw event includes fetch and HLE return cycles");
-  // Provenance: the landing phase is anchored to the hardware-calibrated
-  // cycle-1004 HBlank flag event (commits ad7f718/81beba2, 2026-08-21);
-  // entering before the raw event wakes exactly at the flag edge.
-  expect(hblank_halt_before->ppu().line_cycle() ==
-             PpuTiming::kHblankFlagCycles + 93U,
-         "HBlank Halt-HLE entered before raw HBlank overlaps the event cycle");
+  expect(hblank_halt_before->scheduler().halted() && !hblank_halt_before_step.step->irq_serviced,
+         "Halt suspends the CPU before the enabled peripheral edge");
+  const auto wake = hblank_halt_before->step();
+  expect(wake.step && wake.step->irq_serviced && !wake.instruction &&
+             hblank_halt_before->ppu().line_cycle() == PpuTiming::kHblankFlagCycles &&
+             hblank_halt_before->cpu().register_value(Arm7tdmi::kPc) == 0x18,
+         "HBlank wakes Halt at the documented DISPSTAT edge and vectors without a guest fetch");
   expect(!halt_traces.empty() && halt_traces.front().find("HALT entry") == 0,
          "debug trace sink receives Halt entry diagnostics");
 
@@ -229,19 +224,28 @@ int main() {
   hblank_halt_pending->interrupts().request(InterruptSource::hblank);
   const gba::core::CoreSchedulerFetchStepResult hblank_halt_pending_step =
       hblank_halt_pending->step();
-  // Immediate-exit path: IF is pre-set, so the wait loop returns without
-  // advancing; the measured landing phase differs from the event-crossing
-  // path above (misc-edge calibrates the wake-to-wake spacing, not this).
-  // Provenance: the +53 offset from the cycle-1004 HBlank flag anchor was
-  // re-calibrated by commit 81beba2 (2026-08-21) when the HBlank event and
-  // flag were unified at cycle 1004.
-  expect(hblank_halt_pending->ppu().line_cycle() ==
-             PpuTiming::kHblankFlagCycles + 53U,
-         "pending HBlank Halt-HLE keeps the steady return phase");
-  // Provenance: same 93-cycle fetch + uniform wake-return composition as the
-  // event-crossing fixture above.
-  expect(hblank_halt_pending_step.step->cpu_step.elapsed_cycles == 93,
-         "pending HBlank Halt-HLE includes fetch and HLE return cycles");
+  expect(hblank_halt_pending_step.step && hblank_halt_pending_step.step->irq_serviced &&
+             !hblank_halt_pending->scheduler().halted() &&
+             hblank_halt_pending->cpu().register_value(Arm7tdmi::kPc) == 0x18 &&
+             hblank_halt_pending->ppu().line_cycle() < PpuTiming::kHblankFlagCycles,
+         "an already pending enabled IRQ wakes and vectors before another HBlank");
+
+  auto masked_halt = std::make_unique<CoreSession>();
+  masked_halt->configure_for_game_boot();
+  masked_halt->scheduler().halt_until_interrupt();
+  const auto frozen_pc = masked_halt->cpu().register_value(Arm7tdmi::kPc);
+  auto idle = masked_halt->step();
+  expect(idle.step && !idle.instruction && masked_halt->scheduler().halted() &&
+             masked_halt->scheduler().scheduler_cycles() == PpuTiming::kCyclesPerFrame &&
+             masked_halt->cpu().register_value(Arm7tdmi::kPc) == frozen_pc,
+         "disabled sources yield a complete host frame without executing guest code");
+  masked_halt->interrupts().write_interrupt_enable(1);
+  masked_halt->interrupts().write_ime(0);
+  masked_halt->interrupts().request(InterruptSource::vblank);
+  idle = masked_halt->step();
+  expect(idle.step && !idle.step->irq_serviced && !masked_halt->scheduler().halted() &&
+             masked_halt->cpu().register_value(Arm7tdmi::kPc) == frozen_pc,
+         "IME masks exception entry independently from halt wakeup");
 
   auto div_hle = std::make_unique<CoreSession>();
   div_hle->bios().set_mode(BiosExecutionMode::hle);

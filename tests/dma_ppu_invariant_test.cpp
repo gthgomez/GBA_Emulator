@@ -52,12 +52,12 @@ void test_raster_event_ordering(bool long_dma) {
   (void)session->scheduler().advance_devices(1);
   expect(trace.lines.size() == 1 && trace.scroll[0] == 0,
          "cycle 960 completes row zero with initial scroll");
-  (void)session->scheduler().advance_devices(43);
+  (void)session->scheduler().advance_devices(45);
   expect(session->ppu().render_control().bg_scroll_x[0] == 0,
-         "cycle 1003 has not run HBlank DMA");
+         "cycle 1005 has not run HBlank DMA");
   const auto edge = session->scheduler().advance_devices(1);
   expect(session->ppu().render_control().bg_scroll_x[0] >= 1,
-         "cycle 1004 triggers HBlank DMA");
+         "cycle 1006 triggers HBlank DMA");
   if (long_dma) {
     expect(edge.triggered_dma.units_transferred >= 402,
            "long DMA crosses a second HBlank and triggers its scroll transfer");

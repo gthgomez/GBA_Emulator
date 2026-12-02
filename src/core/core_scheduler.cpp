@@ -21,7 +21,6 @@ namespace {
 constexpr std::uint32_t kGamePakSequentialBoundary = 128U * 1024U;
 constexpr std::uint32_t kGamePakInlineLiteralWindowBytes = 256U;
 constexpr std::uint8_t kPrefetchBufferCapacityHalfwords = 8;
-constexpr std::uint32_t kMaxBiosWaitCycles = 280896U * 2U;
 // IntrWait/Halt busy-spin batches device advancement into chunks of up to
 // this many cycles; each chunk is shrunk to the next potential wake edge so
 // wake phases stay identical to legacy 1-cycle polling (see
@@ -1542,7 +1541,7 @@ void CoreScheduler::halt_until_interrupt() {
 }
 
 bool CoreScheduler::wake_from_halt_if_irq_pending() {
-  if (!halted_ || !interrupts_.irq_line_active()) {
+  if (!halted_ || interrupts_.pending_mask() == 0) {
     return false;
   }
   halted_ = false;
@@ -1776,6 +1775,7 @@ DmaRunResult CoreScheduler::run_ready_immediate_dma() {
 bool CoreScheduler::service_pending_irq(bool from_data_access,
                                         bool from_spaced_timer_io_access) {
   const bool serviced = interrupts_.service_pending_irq(cpu_);
+  if (serviced) halted_ = false;
   if (serviced && bios_hle_enabled()) {
     const std::uint32_t irq_link = cpu_.register_value(Arm7tdmi::kLinkRegister);
     if (irq_link != BiosHleConstants::kIrqReturnSentinelPc) {
@@ -1822,7 +1822,7 @@ bool CoreScheduler::service_pending_irq(bool from_data_access,
 CoreSchedulerStepResult CoreScheduler::step_arm(
     std::uint32_t instruction,
     std::optional<ArmElapsedCycleEstimate> elapsed_override) {
-  if (!hle_work_frames_.empty()) {
+  if (halted_ || !hle_work_frames_.empty()) {
     if (auto work = advance_hle_work()) return *work;
   }
   const std::uint32_t pre_step_pc = cpu_.register_value(Arm7tdmi::kPc);
@@ -2052,7 +2052,7 @@ CoreSchedulerStepResult CoreScheduler::step_arm(
 CoreSchedulerStepResult CoreScheduler::step_thumb(
     std::uint16_t instruction, bool prefetch_internal_load_overlap,
     std::optional<ArmElapsedCycleEstimate> elapsed_override) {
-  if (!hle_work_frames_.empty()) {
+  if (halted_ || !hle_work_frames_.empty()) {
     if (auto work = advance_hle_work()) return *work;
   }
   const std::uint32_t pre_step_pc = cpu_.register_value(Arm7tdmi::kPc);
@@ -2532,8 +2532,8 @@ void CoreScheduler::finish_interrupt_wait_after_irq() {
 }
 
 std::optional<CoreSchedulerStepResult> CoreScheduler::advance_hle_work() {
-  if (hle_work_frames_.empty() ||
-      hle_work_frames_.back().owner_irq_depth != hle_irq_depth()) {
+  if (!halted_ && (hle_work_frames_.empty() ||
+      hle_work_frames_.back().owner_irq_depth != hle_irq_depth())) {
     return std::nullopt;
   }
   const auto pc = cpu_.register_value(Arm7tdmi::kPc);
@@ -2559,6 +2559,20 @@ std::optional<CoreSchedulerStepResult> CoreScheduler::advance_hle_work() {
   // Return control to the host at a frame boundary reached during DMA.
   if (scheduler_cycles_ / PpuTiming::kCyclesPerFrame != frame_before_dma) {
     return result(0, false);
+  }
+  if (halted_) {
+    std::uint32_t idle = 0;
+    while (!wake_from_halt_if_irq_pending()) {
+      const auto remaining = PpuTiming::kCyclesPerFrame - scheduler_cycles_ % PpuTiming::kCyclesPerFrame;
+      const auto cycles = std::min(intr_wait_batch_cycles(interrupts_.interrupt_enable()),
+                                   static_cast<std::uint32_t>(remaining));
+      merge_device_ticks(devices, advance_devices(cycles));
+      idle += cycles;
+      if (scheduler_cycles_ / PpuTiming::kCyclesPerFrame != frame_before_dma) return result(idle, false);
+    }
+    const bool irq = service_pending_irq();
+    if (irq) reset_auto_irq_latency();
+    return result(idle, irq);
   }
   if (interrupts_.irq_line_active() && !cpu_.irq_disabled()) {
     update_auto_irq_latency(0);
@@ -2829,31 +2843,14 @@ ArmStepResult CoreScheduler::execute_hle_swi(BiosSwiCall call,
       memory_.register_ram_reset(cpu_.register_value(0));
       return executed(200);
     }
-    case 0x02: {
-      // Deterministic core path: diagnostics go through the injectable sink
-      // (set_debug_trace_sink) instead of environment-variable gating.
-      if (debug_trace_sink_ != nullptr) {
-        const std::string trace = "HALT entry line=" + std::to_string(ppu_.vcount()) +
-                                  " cycle=" + std::to_string(ppu_.line_cycle()) +
-                                  " before_event=" +
-                                  (ppu_.line_cycle() < PpuTiming::kVisibleCycles ? "1"
-                                                                                 : "0");
+    case 0x02:
+      if (debug_trace_sink_) {
+        const auto trace = "HALT entry line=" + std::to_string(ppu_.vcount()) +
+                           " cycle=" + std::to_string(ppu_.line_cycle());
         debug_trace_sink_(trace.c_str());
       }
-      if (!wait_for_interrupt_mask(interrupts_.interrupt_enable(), false)) {
-        return unsupported();
-      }
-      const std::uint16_t hblank_irq =
-          static_cast<std::uint16_t>(1U << static_cast<std::uint8_t>(InterruptSource::hblank));
-      if ((interrupts_.pending_mask() & hblank_irq) == 0) {
-        return executed(1);
-      }
-      // Uniform wake-return latency: the previous 82/83 split keyed off a
-      // within-line boundary that flips across consecutive halts (confirmed
-      // via GBA_DEBUG_HALT trace: entries at cycle 544 -> 82, 1116 -> 83),
-      // injecting cadence jitter into misc-edge "H-blank bit start".
-      return executed(BiosHleConstants::kHblankHaltReturnCycles);
-    }
+      halt_until_interrupt();
+      return executed(1);
     case 0x04:
     case 0x05: {
       const bool vblank = call.service == 0x05;
@@ -3071,38 +3068,6 @@ std::uint32_t CoreScheduler::intr_wait_batch_cycles(std::uint16_t mask) const {
                     1U, kIntrWaitCoarseBatchCycles);
 }
 
-bool CoreScheduler::wait_for_interrupt_mask(std::uint16_t mask, bool discard_old_flags) {
-  if (mask == 0) {
-    return false;
-  }
-  if (discard_old_flags) {
-    interrupts_.write_interrupt_flags(mask);
-  }
-  // S4: batch device advancement into deterministic chunks instead of a
-  // 1-cycle busy loop. intr_wait_batch_cycles never lets a chunk cross the
-  // next wake edge, so the cycle at which the wait returns is identical to
-  // the legacy per-cycle polling loop.
-  for (std::uint32_t cycles = 0; cycles < kMaxBiosWaitCycles;) {
-    if ((interrupts_.interrupt_flags() & mask) != 0) {
-      if (interrupts_.irq_line_active() && !cpu_.irq_disabled()) {
-        auto_irq_line_high_ = true;
-        auto_irq_latency_cycles_ = 0;
-      }
-      return true;
-    }
-    const std::uint32_t remaining = kMaxBiosWaitCycles - cycles;
-    const std::uint32_t batch = std::min(intr_wait_batch_cycles(mask), remaining);
-    [[maybe_unused]] const CoreDeviceTickResult devices = advance_devices(batch);
-    cycles += batch;
-  }
-  const bool matched = (interrupts_.interrupt_flags() & mask) != 0;
-  if (matched && interrupts_.irq_line_active() && !cpu_.irq_disabled()) {
-    auto_irq_line_high_ = true;
-    auto_irq_latency_cycles_ = 0;
-  }
-  return matched;
-}
-
 std::optional<std::uint32_t> CoreScheduler::hle_cpu_set(bool fast) {
   const std::uint32_t source = cpu_.register_value(0);
   const std::uint32_t dest = cpu_.register_value(1);
@@ -3247,7 +3212,7 @@ CoreSchedulerStepResult CoreScheduler::step_simple_arm_fast_path(
 }
 
 CoreSchedulerFetchStepResult CoreScheduler::step_arm_from_pc() {
-  if (!hle_work_frames_.empty()) {
+  if (halted_ || !hle_work_frames_.empty()) {
     if (auto work = step_hle_work_from_pc()) return *work;
   }
   const std::uint32_t fetch_address = cpu_.register_value(Arm7tdmi::kPc);
@@ -3431,7 +3396,7 @@ CoreSchedulerFetchStepResult CoreScheduler::step_arm_from_pc() {
 }
 
 CoreSchedulerFetchStepResult CoreScheduler::step_from_pc() {
-  if (!hle_work_frames_.empty()) {
+  if (halted_ || !hle_work_frames_.empty()) {
     if (auto work = step_hle_work_from_pc()) return *work;
   }
   recover_thumb_state_from_rom_misfetch(cpu_, memory_, thumb_misfetch_recovery_count_);
