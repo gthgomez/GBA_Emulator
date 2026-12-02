@@ -291,6 +291,23 @@ inline std::optional<std::string> backup_file(const std::string& path,
   return std::nullopt;
 }
 
+inline std::optional<std::string> preserve_battery_before_state(
+    const std::string& path, const std::vector<std::uint8_t>& bytes) {
+  const std::string base = path + ".before-state";
+  for (int index = 0; index < 1000; ++index) {
+    const std::string destination = index == 0 ? base : base + "." + std::to_string(index);
+    if (write_file_atomic(destination, bytes, ExistingFile::preserve)) {
+      if (read_binary_file_checked(destination, kMaxCartridgeSaveBytes) == bytes) {
+        return destination;
+      }
+      return std::nullopt;
+    }
+    std::error_code ec;
+    if (!std::filesystem::exists(native_path(destination), ec) || ec) break;
+  }
+  return std::nullopt;
+}
+
 // Adjacent files retain raw-save interoperability. A managed directory binds
 // the slot to the exact ROM bytes and the selected backup hardware.
 inline std::string save_data_prefix(const std::string& rom_path,

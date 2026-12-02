@@ -25,7 +25,7 @@ using gba::core::CoreSession;
 using gba::core::GamePakSaveType;
 using gba::core::SaveStateCodec;
 using gba::desktop::SaveStateLoadStatus;
-using gba::desktop::load_save_state_for_session;
+using gba::desktop::prepare_save_state_for_session;
 
 constexpr std::uint32_t kAddR0R0Imm1 = 0xE2800001U;
 constexpr std::uint32_t kBranchBackOneInstruction = 0xEAFFFFFDU;
@@ -65,14 +65,19 @@ int main() {
   const std::uint64_t source_hash = source->state_hash();
   source.reset();
 
-  // Same-ROM load commits the snapshot.
+  // Preparing a same-ROM state leaves the live machine intact until commit.
   std::unique_ptr<CoreSession> same_rom_live = make_session(rom_a);
   expect(same_rom_live->memory().configure_game_pak_save(GamePakSaveType::sram32k),
          "configure matching save protocol");
   std::unique_ptr<CoreSession> scratch = std::make_unique<CoreSession>();
-  expect(load_save_state_for_session(*same_rom_live, blob, *scratch) ==
+  const auto before = same_rom_live->state_hash();
+  expect(prepare_save_state_for_session(*same_rom_live, blob, *scratch) ==
              SaveStateLoadStatus::ok,
-         "same-ROM state loads");
+         "same-ROM state prepares successfully");
+  expect(same_rom_live->state_hash() == before, "preparing leaves live progress intact");
+  auto prepared = std::make_unique<gba::core::CoreSessionState>();
+  scratch->save_state_into(*prepared);
+  same_rom_live->load_state(*prepared);
   expect(same_rom_live->state_hash() == source_hash,
          "same-ROM load restores the captured machine");
 
@@ -81,7 +86,7 @@ int main() {
   expect(different_save_live->memory().configure_game_pak_save(GamePakSaveType::eeprom8k),
          "configure different save protocol");
   const std::uint64_t different_save_hash = different_save_live->state_hash();
-  expect(load_save_state_for_session(*different_save_live, blob, *scratch) ==
+  expect(prepare_save_state_for_session(*different_save_live, blob, *scratch) ==
              SaveStateLoadStatus::wrong_save_type,
          "same-ROM state with different save type is refused");
   expect(different_save_live->state_hash() == different_save_hash,
@@ -92,7 +97,7 @@ int main() {
   expect(wrong_rom_live->memory().write32(0x02000004, 0x12345678U), "seed live EWRAM");
   const std::uint64_t wrong_rom_hash = wrong_rom_live->state_hash();
   std::unique_ptr<CoreSession> scratch_b = std::make_unique<CoreSession>();
-  expect(load_save_state_for_session(*wrong_rom_live, blob, *scratch_b) ==
+  expect(prepare_save_state_for_session(*wrong_rom_live, blob, *scratch_b) ==
              SaveStateLoadStatus::wrong_rom,
          "state from a different ROM is refused");
   expect(wrong_rom_live->state_hash() == wrong_rom_hash,
@@ -105,7 +110,7 @@ int main() {
   std::vector<std::uint8_t> corrupt = blob;
   corrupt.at(0) = 0;  // Break the magic.
   std::unique_ptr<CoreSession> scratch_c = std::make_unique<CoreSession>();
-  expect(load_save_state_for_session(*wrong_rom_live, corrupt, *scratch_c) ==
+  expect(prepare_save_state_for_session(*wrong_rom_live, corrupt, *scratch_c) ==
              SaveStateLoadStatus::decode_failed,
          "corrupt blob fails to decode");
   expect(wrong_rom_live->state_hash() == wrong_rom_hash,
@@ -121,18 +126,20 @@ int main() {
   const auto flash_blob = SaveStateCodec::encode(*flash_source);
   expect(same_rom_live->memory().configure_game_pak_save(GamePakSaveType::flash128k),
          "select matching Flash128K protocol");
-  expect(load_save_state_for_session(*same_rom_live, flash_blob, *scratch) ==
+  expect(prepare_save_state_for_session(*same_rom_live, flash_blob, *scratch) ==
              SaveStateLoadStatus::ok,
          "play-mode guard accepts matching Flash128K snapshot");
+  scratch->save_state_into(*prepared);
+  same_rom_live->load_state(*prepared);
   expect(same_rom_live->state_hash() == flash_source->state_hash() &&
              same_rom_live->memory().export_game_pak_save() == flash_data,
          "play-mode guard restores both flash banks");
-  expect(load_save_state_for_session(*different_save_live, flash_blob, *scratch) ==
+  expect(prepare_save_state_for_session(*different_save_live, flash_blob, *scratch) ==
              SaveStateLoadStatus::wrong_save_type,
          "decoded Flash128K state still rejects mismatched protocol");
   expect(different_save_live->state_hash() == different_save_hash,
          "Flash128K protocol refusal preserves live session");
-  expect(load_save_state_for_session(*wrong_rom_live, flash_blob, *scratch) ==
+  expect(prepare_save_state_for_session(*wrong_rom_live, flash_blob, *scratch) ==
              SaveStateLoadStatus::wrong_rom,
          "decoded Flash128K state still rejects wrong ROM");
   expect(wrong_rom_live->state_hash() == wrong_rom_hash,

@@ -641,7 +641,7 @@ bool DesktopApp::read_save_state_path(const std::string& path, const std::string
   // the (heap-resident) DesktopApp against the thread-stack reservation.
   auto scratch = std::make_unique<gba::core::CoreSession>();
   const SaveStateLoadStatus status =
-      load_save_state_for_session(runtime_.session(), blob, *scratch);
+      prepare_save_state_for_session(runtime_.session(), blob, *scratch);
   if (status == SaveStateLoadStatus::decode_failed) {
     std::cerr << "gba-desktop: " << label
               << " failed to load (corrupt, unsupported, or mismatched)\n";
@@ -657,6 +657,33 @@ bool DesktopApp::read_save_state_path(const std::string& path, const std::string
               << " uses a different save type; refusing to load\n";
     return false;
   }
+  if (!cartridge_save_path_.empty()) {
+    const auto restored = scratch->memory().export_game_pak_save();
+    const auto current = runtime_.session().memory().export_game_pak_save();
+    const auto preserve = [&](const auto& bytes) {
+      const auto copy = persistence::preserve_battery_before_state(cartridge_save_path_, bytes);
+      if (!copy) {
+        std::cerr << "gba-desktop: cannot preserve cartridge progress; refusing to load "
+                  << label << "\n";
+        return false;
+      }
+      std::cerr << "gba-desktop: preserved cartridge progress at " << *copy << "\n";
+      return true;
+    };
+    if (current != restored &&
+        (cartridge_save_initialized_on_disk_ || current != cartridge_save_snapshot_) &&
+        !preserve(current)) {
+      return false;
+    }
+    if (cartridge_save_initialized_on_disk_ && cartridge_save_on_disk_ &&
+        *cartridge_save_on_disk_ != current && *cartridge_save_on_disk_ != restored &&
+        !preserve(*cartridge_save_on_disk_)) {
+      return false;
+    }
+  }
+  auto prepared = std::make_unique<gba::core::CoreSessionState>();
+  scratch->save_state_into(*prepared);
+  runtime_.session().load_state(*prepared);
   // Keep held buttons working against the restored session.
   sync_input_mask();
   clear_queued_audio();

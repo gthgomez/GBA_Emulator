@@ -138,6 +138,27 @@ def competing_existing_save(host, root, rom):
     require(target.read_bytes() == b"\x02" + initial[1:], "the stale writer erased newer progress")
 
 
+def older_state_preserves_newer_battery(host, root, idle_rom):
+    saves = root / "older-state"
+    saves.mkdir()
+    checkpoint = root / "old.state"
+    created = run(host, "--headless", "--rom", idle_rom, "--save-type", "sram32k",
+                  "--frames", 2, "--save-state", checkpoint)
+    require(created.returncode == 0, created.stderr)
+    target = saves / f"{hashlib.sha256(idle_rom.read_bytes()).hexdigest()}.sram32k.sav"
+    options = ["--rom", idle_rom, "--save-type", "sram32k", "--save-directory", saves,
+               "--load-state", checkpoint, "--quit-after", 2]
+    for byte in (0x51, 0x6F):
+        newer = bytes([byte]) * 32768
+        target.write_bytes(newer)
+        resumed = run(host, *options)
+        require(resumed.returncode == 0 and "save state loaded" in resumed.stderr, resumed.stderr)
+        require(target.read_bytes() != newer, "checkpoint did not restore the old battery")
+    backups = {path.read_bytes() for path in saves.glob("*.before-state*")}
+    require(backups == {bytes([0x51]) * 32768, bytes([0x6F]) * 32768},
+            "loading an older state lost a newer battery generation")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--exe", required=True, type=Path)
@@ -195,6 +216,7 @@ def main():
         subprocess.run([sys.executable, generator, "--kind", "video", "--output", replacement],
                        check=True, capture_output=True, timeout=10)
         legacy_import_after_visit(host, root, replacement)
+        older_state_preserves_newer_battery(host, root, replacement)
         active = root / "active.gba"
         active.write_bytes(rom.read_bytes())
         active_save = root / "active.gba.sav"

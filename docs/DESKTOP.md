@@ -137,6 +137,10 @@ so no button stays stuck.
   for the pending save; changing ROM or resetting does not change its captured
   contents or destination. The snapshot format and atomic file replacement are
   the same as for synchronous/headless saves.
+- Before a state load would rewind the cartridge battery, the host writes and
+  verifies unique `.before-state` copies of the newer bytes. An unsuccessful
+  backup leaves the current machine running. Use the raw importer with an
+  unused slot to recover a backup.
 - Cartridge saves and checkpoints are staged on the destination filesystem and
   committed with one rename. An interrupted process can leave a
   `.gba-save-*` staging directory. The existing save remains intact if the
