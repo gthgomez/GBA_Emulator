@@ -222,7 +222,7 @@ bool DesktopApp::load_rom_from_path(const std::string& path, bool allow_rollback
       runtime_.session().memory().has_game_pak_save();
   cartridge_save_snapshot_.clear();
   cartridge_save_initialized_on_disk_ = false;
-  rejected_cartridge_save_preserved_ = false;
+  cartridge_save_on_disk_.reset();
   legacy_cartridge_save_available_ = false;
   retry_cartridge_save_enable_ = false;
   frames_since_save_flush_ = 0;
@@ -255,11 +255,16 @@ bool DesktopApp::load_rom_from_path(const std::string& path, bool allow_rollback
       std::cerr << "gba-desktop: recovered interrupted save write from "
                 << cartridge_save_path_ << ".old\n";
     }
-    const std::vector<std::uint8_t> existing =
-        cartridge_save_enabled_ ? persistence::read_binary_file(cartridge_save_path_, save_size)
-                                : std::vector<std::uint8_t>{};
     if (cartridge_save_enabled_ && std::filesystem::exists(save_path, save_ec)) {
-      if (runtime_.session().memory().import_game_pak_save(configured, existing)) {
+      auto existing = persistence::read_binary_file_checked(
+          cartridge_save_path_, persistence::kMaxCartridgeSaveBytes);
+      if (!existing) {
+        std::cerr << "gba-desktop: could not read the existing cartridge save at " << save_path
+                  << "; cartridge save writes are DISABLED\n";
+        cartridge_save_enabled_ = false;
+        retry_cartridge_save_enable_ = true;
+      } else if (runtime_.session().memory().import_game_pak_save(configured, *existing)) {
+        cartridge_save_on_disk_ = std::move(existing);
         cartridge_save_initialized_on_disk_ = true;
         stats_.cartridge_save_loaded = true;
         std::cerr << "gba-desktop: loaded cartridge save (" << stats_.cartridge_save_kind
@@ -267,9 +272,10 @@ bool DesktopApp::load_rom_from_path(const std::string& path, bool allow_rollback
       } else {
         const auto backup = persistence::backup_file(cartridge_save_path_, ".rejected");
         std::cerr << "gba-desktop: cartridge save rejected (" << stats_.cartridge_save_kind
-                  << ", " << existing.size() << " bytes)";
-        if (backup.has_value()) {
-          rejected_cartridge_save_preserved_ = true;
+                  << ", " << existing->size() << " bytes, expected " << save_size << ")";
+        if (backup && persistence::read_binary_file_checked(*backup,
+                persistence::kMaxCartridgeSaveBytes) == existing) {
+          cartridge_save_on_disk_ = std::move(existing);
           std::cerr << "; preserved copy at " << *backup;
         } else {
           // Fail closed: without a preserved copy, flushing this session's
@@ -282,6 +288,11 @@ bool DesktopApp::load_rom_from_path(const std::string& path, bool allow_rollback
         }
         std::cerr << "; starting with a fresh save\n";
       }
+    } else if (cartridge_save_enabled_ && save_ec) {
+      cartridge_save_enabled_ = false;
+      retry_cartridge_save_enable_ = true;
+      std::cerr << "gba-desktop: cannot inspect cartridge save " << save_path
+                << "; cartridge save writes are DISABLED\n";
     } else if (cartridge_save_enabled_ && !options_.save_directory.empty()) {
       const auto legacy = persistence::native_path(options_.save_directory) /
           persistence::native_path(persistence::cartridge_save_path(path)).filename();
@@ -329,8 +340,7 @@ bool DesktopApp::import_initial_cartridge_save(gba::core::GamePakSaveType type) 
               << save_kind_name(type) << " (expected " << expected_size << " bytes)\n";
     return false;
   }
-  if (!persistence::write_file_atomic(cartridge_save_path_, imported,
-                                      persistence::ExistingFile::preserve)) {
+  if (!persistence::write_cartridge_save(cartridge_save_path_, imported, std::nullopt)) {
     std::cerr << "gba-desktop: could not create the imported save at " << target << "\n";
     return false;
   }
@@ -340,6 +350,7 @@ bool DesktopApp::import_initial_cartridge_save(gba::core::GamePakSaveType type) 
     return false;
   }
   cartridge_save_snapshot_ = std::move(imported);
+  cartridge_save_on_disk_ = cartridge_save_snapshot_;
   cartridge_save_initialized_on_disk_ = true;
   stats_.cartridge_save_loaded = true;
   std::cerr << "gba-desktop: imported and verified cartridge save at " << target << "\n";
@@ -526,12 +537,11 @@ bool DesktopApp::flush_cartridge_save(bool force) {
       return true;
     }
   }
-  if (!cartridge_save_enabled_ && retry_cartridge_save_enable_ &&
-      persistence::recover_file_orphan(target, ec)) {
-    const bool exists = std::filesystem::exists(target, ec);
-    if (!ec && (!exists || persistence::backup_file(cartridge_save_path_, ".rejected"))) {
+  if (!cartridge_save_enabled_ && retry_cartridge_save_enable_) {
+    const auto status = std::filesystem::symlink_status(target, ec);
+    if (status.type() == std::filesystem::file_type::not_found &&
+        !std::filesystem::exists(persistence::native_path(cartridge_save_path_ + ".old"), ec) && !ec) {
       cartridge_save_enabled_ = true;
-      rejected_cartridge_save_preserved_ = exists;
       retry_cartridge_save_enable_ = false;
       update_window_title();
       std::cerr << "gba-desktop: cartridge save destination ready again: "
@@ -548,17 +558,15 @@ bool DesktopApp::flush_cartridge_save(bool force) {
               << cartridge_save_path_ << "\n";
     return false;
   }
-  const auto existing = cartridge_save_initialized_on_disk_ || rejected_cartridge_save_preserved_
-      ? persistence::ExistingFile::replace : persistence::ExistingFile::preserve;
-  if (persistence::write_file_atomic(cartridge_save_path_, current, existing)) {
+  if (persistence::write_cartridge_save(cartridge_save_path_, current, cartridge_save_on_disk_)) {
     cartridge_save_initialized_on_disk_ = true;
     legacy_cartridge_save_available_ = false;
+    cartridge_save_on_disk_ = current;
     cartridge_save_snapshot_ = std::move(current);
     return true;
   }
   std::cerr << "gba-desktop: failed to write cartridge save: " << cartridge_save_path_
-            << (existing == persistence::ExistingFile::preserve
-                ? "; the destination must be writable and unused\n" : "\n");
+            << "; check permissions and reload if another session changed the save\n";
   return false;
 }
 

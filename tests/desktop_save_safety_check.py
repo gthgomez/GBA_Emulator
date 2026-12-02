@@ -82,13 +82,18 @@ def competing_first_write(host, root, rom):
     with log.open("w") as stderr, subprocess.Popen(
             [host, "--rom", rom, "--save-directory", saves, "--quit-after", "240"],
             stderr=stderr) as process:
-        wait_for_log(process, log, "legacy raw save at")
-        imported = run(host, "--rom", rom, "--save-directory", saves, "--import-save", raw,
-                       "--quit-after", 2)
-        require(imported.returncode == 0 and "imported and verified cartridge save" in imported.stderr,
-                imported.stderr)
-        require(process.wait(timeout=10) == 3 and "destination must be writable and unused" in log.read_text(),
-                "the concurrent first writer did not report the now occupied slot")
+        try:
+            wait_for_log(process, log, "legacy raw save at")
+            imported = run(host, "--rom", rom, "--save-directory", saves, "--import-save", raw,
+                           "--quit-after", 2)
+            require(imported.returncode == 0 and "imported and verified cartridge save" in imported.stderr,
+                    imported.stderr)
+            require(process.wait(timeout=10) == 3 and "another session changed the save" in log.read_text(),
+                    "the concurrent first writer did not report the now occupied slot")
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=10)
     require(target.read_bytes() == b"\x6B" + legacy[1:] and raw.read_bytes() == legacy,
             "the concurrent first writer replaced the imported save")
 
@@ -109,6 +114,31 @@ def legacy_import_after_visit(host, root, idle_rom):
             imported.stderr)
 
 
+def competing_existing_save(host, root, rom):
+    saves = root / "competing-existing"
+    init = run(host, "--rom", rom, "--save-directory", saves, "--quit-after", 2)
+    require(init.returncode == 0, init.stderr)
+    target = saves / f"{hashlib.sha256(rom.read_bytes()).hexdigest()}.sram32k.sav"
+    initial = target.read_bytes()
+    log = root / "competing-existing.log"
+    with log.open("w") as stderr, subprocess.Popen(
+            [host, "--rom", rom, "--save-directory", saves, "--quit-after", "240"],
+            stderr=stderr) as process:
+        try:
+            wait_for_log(process, log, "loaded cartridge save")
+            updated = run(host, "--rom", rom, "--save-directory", saves, "--reset-after", 3,
+                          "--quit-after", 6)
+            require(updated.returncode == 0 and target.read_bytes() == b"\x02" + initial[1:],
+                    updated.stderr)
+            require(process.wait(timeout=10) == 3 and "another session changed the save" in log.read_text(),
+                    "the stale writer did not report concurrent cartridge progress")
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=10)
+    require(target.read_bytes() == b"\x02" + initial[1:], "the stale writer erased newer progress")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--exe", required=True, type=Path)
@@ -125,6 +155,7 @@ def main():
                        check=True, capture_output=True, timeout=10)
         managed_save_safety(host, root, rom)
         competing_first_write(host, root, rom)
+        competing_existing_save(host, root, rom)
         file_at_directory = root / "no-directory"
         file_at_directory.write_bytes(b"keep this file")
         failed = run(host, "--rom", rom, "--save-directory", file_at_directory,

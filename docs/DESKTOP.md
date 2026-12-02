@@ -108,7 +108,10 @@ so no button stays stuck.
   copy, creates it without replacing an existing slot and verifies readback.
   First writes to unused slots use a same-volume Windows move or a hard link
   on POSIX with exclusive destination creation. Concurrent first writers
-  cannot replace each other's data.
+  cannot replace each other's data. Later writes compare the current bytes
+  with the last version this session observed before replacing them. A
+  per-slot `.lock` file coordinates that check with other instances of this
+  host. The OS releases the lock on exit or process termination.
   An unchanged session leaves a legacy migration slot empty. If a new game
   has written progress to the managed slot, choose a separate save directory
   to import the legacy copy and retain both histories.
@@ -283,7 +286,10 @@ BIOS files, or private saves are used or committed.
   save-family markers with `--save-type` when the title's backup hardware is known.
 - A failed cartridge save is retried on the next flush interval. If quitting
   fails to save your progress, choose **Keep playing**, free disk space or
-  restore write access, and try again. Scripts using `--quit-after` exit with
+  restore write access, and try again. An unreadable existing file or a save
+  updated by another session is preserved. Reload to observe that file, or
+  move it to a safe location before retrying with this session's progress.
+  Scripts using `--quit-after` exit with
   status 3 when cartridge progress could not be saved.
   If the system cannot show a dialog, the title bar displays the error. Esc
   retries the save, and Shift+Esc explicitly quits without saving.
