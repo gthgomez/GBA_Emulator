@@ -17,8 +17,8 @@ int main() {
   static_assert(PpuTiming::kVisibleLines == 160, "GBA visible lines are fixed");
   static_assert(PpuTiming::kTotalLines == 228, "GBA total lines are fixed");
   static_assert(PpuTiming::kVisibleCycles == 960, "GBA visible scanline cycles are fixed");
-  static_assert(PpuTiming::kHblankFlagCycles == 1004,
-                "DISPSTAT HBlank flag asserts after 1004 cycles per scanline");
+  static_assert(PpuTiming::kHblankFlagCycles == 1006,
+                "DISPSTAT HBlank flag asserts after 1006 cycles per scanline");
   static_assert(PpuTiming::kHblankCycles == 272, "GBA HBlank cycles are fixed");
   static_assert(PpuTiming::kCyclesPerLine == 1232, "GBA scanline cycles are fixed");
   static_assert(PpuTiming::kCyclesPerFrame == 280896, "GBA frame cycles are fixed");
@@ -76,6 +76,19 @@ int main() {
   expect(render_control.bldcnt == 0x00BF, "render control exposes BLDCNT");
   expect(render_control.bldalpha == 0x1008, "render control exposes BLDALPHA");
   expect(render_control.bldy == 0x000F, "render control exposes BLDY");
+  ppu.reset();
+
+  expect(ppu.write_lcd_control(0x04000044, 0x50E3), "set WIN0 end at row 227");
+  expect(ppu.write_lcd_control(0x04000046, 0x50E4), "set WIN1 end beyond VCOUNT");
+  ppu.tick(80U * PpuTiming::kCyclesPerLine + PpuTiming::kVisibleCycles - 1, interrupts);
+  expect(ppu.scanline_render_control().vertical_window_mask == 0, "windows wait for the scanline sample");
+  ppu.tick(1, interrupts);
+  expect(ppu.scanline_render_control().vertical_window_mask == 3, "both windows open at their top edge");
+  ppu.tick(147U * PpuTiming::kCyclesPerLine, interrupts);
+  expect(ppu.scanline_render_control().vertical_window_mask == 2, "only the reached bottom edge closes");
+  ppu.tick(PpuTiming::kCyclesPerLine, interrupts);
+  expect(ppu.vcount() == 0 && ppu.scanline_render_control().vertical_window_mask == 2,
+         "frame wrap preserves a window whose bottom cannot be reached");
   ppu.reset();
 
   ppu.write_dispstat(0xFFFF);

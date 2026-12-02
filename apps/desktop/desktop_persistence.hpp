@@ -18,6 +18,18 @@
 #include <system_error>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 namespace gba::desktop::persistence {
 
 // Narrow path strings crossing this API are UTF-8. SDL hands the host UTF-8
@@ -30,9 +42,7 @@ inline std::filesystem::path native_path(const std::string& utf8_path) {
   return std::filesystem::u8path(utf8_path);
 }
 
-// Reads a whole file. Returns an empty vector when the file is missing,
-// unreadable, or genuinely empty; callers treat all three as "no data".
-inline std::vector<std::uint8_t> read_binary_file(
+inline std::optional<std::vector<std::uint8_t>> read_binary_file_checked(
     const std::string& path,
     std::size_t max_size = std::numeric_limits<std::size_t>::max()) {
   std::error_code ec;
@@ -40,25 +50,47 @@ inline std::vector<std::uint8_t> read_binary_file(
   // Directories can be opened on some platforms; reject anything that is not a
   // regular file so tellg() cannot report a nonsense size.
   if (!std::filesystem::is_regular_file(native, ec)) {
-    return {};
+    return std::nullopt;
   }
   std::ifstream file(native, std::ios::binary | std::ios::ate);
   if (!file) {
-    return {};
+    return std::nullopt;
   }
   const std::streamsize size = file.tellg();
   if (size < 0 || static_cast<std::uintmax_t>(size) > max_size) {
-    return {};
+    return std::nullopt;
   }
   file.seekg(0, std::ios::beg);
   std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
   if (!bytes.empty()) {
     file.read(reinterpret_cast<char*>(bytes.data()), size);
     if (!file || file.gcount() != size) {
-      return {};
+      return std::nullopt;
     }
   }
   return bytes;
+}
+
+// Old callers use empty as their file-read failure result.
+inline std::vector<std::uint8_t> read_binary_file(
+    const std::string& path,
+    std::size_t max_size = std::numeric_limits<std::size_t>::max()) {
+  return read_binary_file_checked(path, max_size).value_or(std::vector<std::uint8_t>{});
+}
+
+inline bool publish_file_if_absent(const std::filesystem::path& staged,
+                                   const std::filesystem::path& target,
+                                   std::error_code& ec) {
+#ifdef _WIN32
+  if (::MoveFileExW(staged.c_str(), target.c_str(), 0)) {
+    ec.clear();
+  } else {
+    ec = std::error_code(static_cast<int>(::GetLastError()), std::system_category());
+  }
+#else
+  std::filesystem::create_hard_link(staged, target, ec);
+#endif
+  return !ec;
 }
 
 // Restore the original left by older versions' two-rename fallback.
@@ -79,8 +111,20 @@ inline bool recover_file_orphan(const std::filesystem::path& target,
   if (ec || !fs::is_regular_file(backup_status)) {
     return false;
   }
-  fs::rename(backup, target, ec);
-  return !ec;
+  if (!publish_file_if_absent(backup, target, ec)) {
+    std::error_code target_error;
+    if (!fs::is_regular_file(fs::symlink_status(target, target_error)) || target_error) {
+      return false;
+    }
+    // A concurrent startup may already have recovered this slot.
+    ec.clear();
+    return true;
+  }
+#ifndef _WIN32
+  std::error_code ignored;
+  fs::remove(backup, ignored);
+#endif
+  return true;
 }
 
 inline std::vector<std::uint8_t> read_checkpoint(const std::string& path) {
@@ -96,17 +140,20 @@ inline std::vector<std::uint8_t> read_checkpoint(const std::string& path) {
   return read_binary_file(path);
 }
 
-// Stage in a unique directory on the destination filesystem and commit with
-// one rename. An interrupted process can leave staging debris, while the live
-// file always retains a complete payload. No power-loss durability is implied.
+enum class ExistingFile { replace, preserve };
+
+// Stage in a unique directory on the destination filesystem and publish a
+// complete file. The preserve mode refuses an existing destination atomically.
+// An interrupted process can leave debris, but the live file is never partial.
 inline bool write_file_atomic(const std::string& path,
-                              const std::vector<std::uint8_t>& bytes) {
+                              const std::vector<std::uint8_t>& bytes,
+                              ExistingFile existing = ExistingFile::replace) {
   namespace fs = std::filesystem;
   std::error_code ec;
   const fs::path target = native_path(path);
   const auto target_status = fs::symlink_status(target, ec);
   if (target_status.type() != fs::file_type::not_found &&
-      (ec || !fs::is_regular_file(target_status))) {
+      (existing == ExistingFile::preserve || ec || !fs::is_regular_file(target_status))) {
     return false;
   }
   const fs::path dir =
@@ -138,13 +185,89 @@ inline bool write_file_atomic(const std::string& path,
   out.close();
   bool written = false;
   if (out) {
-    fs::rename(temp, target, ec);
-    written = !ec;
+    if (existing == ExistingFile::preserve) {
+      written = publish_file_if_absent(temp, target, ec);
+    } else {
+      fs::rename(temp, target, ec);
+      written = !ec;
+    }
   }
   std::error_code ignored;
   fs::remove(temp, ignored);
   fs::remove(staging, ignored);
   return written;
+}
+
+// A stable sidecar coordinates only the brief replace transaction. The OS
+// releases ownership on process termination. Keeping the sidecar avoids
+// unlinking a lock inode another process may already have opened.
+class CartridgeWriteLock {
+ public:
+  explicit CartridgeWriteLock(const std::filesystem::path& path) {
+#ifdef _WIN32
+    handle_ = ::CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
+                            FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (handle_ != INVALID_HANDLE_VALUE &&
+        (!::GetFileInformationByHandle(handle_, &info) ||
+         (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)))) {
+      ::CloseHandle(handle_);
+      handle_ = INVALID_HANDLE_VALUE;
+    }
+#else
+    fd_ = ::open(path.c_str(), O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0666);
+    struct stat info{};
+    if (fd_ >= 0 && (::fstat(fd_, &info) != 0 || !S_ISREG(info.st_mode) ||
+                     ::flock(fd_, LOCK_EX | LOCK_NB) != 0)) {
+      ::close(fd_);
+      fd_ = -1;
+    }
+#endif
+  }
+  CartridgeWriteLock(const CartridgeWriteLock&) = delete;
+  CartridgeWriteLock& operator=(const CartridgeWriteLock&) = delete;
+
+  ~CartridgeWriteLock() {
+#ifdef _WIN32
+    if (held()) ::CloseHandle(handle_);
+#else
+    if (held()) ::close(fd_);
+#endif
+  }
+
+  bool held() const {
+#ifdef _WIN32
+    return handle_ != INVALID_HANDLE_VALUE;
+#else
+    return fd_ >= 0;
+#endif
+  }
+
+ private:
+#ifdef _WIN32
+  HANDLE handle_ = INVALID_HANDLE_VALUE;
+#else
+  int fd_ = -1;
+#endif
+};
+
+constexpr std::size_t kMaxCartridgeSaveBytes = 128U * 1024U;
+
+inline bool write_cartridge_save(
+    const std::string& path, const std::vector<std::uint8_t>& bytes,
+    const std::optional<std::vector<std::uint8_t>>& expected) {
+  CartridgeWriteLock lock(native_path(path + ".lock"));
+  if (!lock.held()) return false;
+  std::error_code ec;
+  const auto status = std::filesystem::symlink_status(native_path(path), ec);
+  if (status.type() == std::filesystem::file_type::not_found) {
+    return write_file_atomic(path, bytes, ExistingFile::preserve);
+  }
+  if (ec || !std::filesystem::is_regular_file(status) || !expected ||
+      read_binary_file_checked(path, kMaxCartridgeSaveBytes) != expected) {
+    return false;
+  }
+  return write_file_atomic(path, bytes);
 }
 
 // Copies `path` to a unique sibling named `<path><suffix>` (appending
@@ -168,15 +291,33 @@ inline std::optional<std::string> backup_file(const std::string& path,
   return std::nullopt;
 }
 
-// Prefix shared by a ROM's cartridge save and save states. Lives next to the
-// ROM by default, or in `save_directory` under the ROM's file name.
+inline std::optional<std::string> preserve_battery_before_state(
+    const std::string& path, const std::vector<std::uint8_t>& bytes) {
+  const std::string base = path + ".before-state";
+  for (int index = 0; index < 1000; ++index) {
+    const std::string destination = index == 0 ? base : base + "." + std::to_string(index);
+    if (write_file_atomic(destination, bytes, ExistingFile::preserve)) {
+      if (read_binary_file_checked(destination, kMaxCartridgeSaveBytes) == bytes) {
+        return destination;
+      }
+      return std::nullopt;
+    }
+    std::error_code ec;
+    if (!std::filesystem::exists(native_path(destination), ec) || ec) break;
+  }
+  return std::nullopt;
+}
+
+// Adjacent files retain raw-save interoperability. A managed directory binds
+// the slot to the exact ROM bytes and the selected backup hardware.
 inline std::string save_data_prefix(const std::string& rom_path,
-                                    const std::string& save_directory) {
+                                    const std::string& save_directory,
+                                    const std::string& rom_sha256,
+                                    const std::string& save_type) {
   if (save_directory.empty()) {
     return rom_path;
   }
-  return (native_path(save_directory) / native_path(rom_path).filename())
-      .u8string();
+  return (native_path(save_directory) / (rom_sha256 + "." + save_type)).u8string();
 }
 
 inline std::string cartridge_save_path(const std::string& prefix) {

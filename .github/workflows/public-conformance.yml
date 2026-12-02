@@ -1,0 +1,82 @@
+name: Public GBA hardware conformance
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/public-conformance.yml
+      - include/gba/**
+      - src/core/**
+      - tools/mgba-suite-runner.cpp
+      - tools/run-mgba-suite.ps1
+      - tools/run-video-suite-all.ps1
+      - tools/video-oracle-gate.ps1
+      - tests/video_oracle_gate_test.ps1
+
+permissions:
+  contents: read
+
+jobs:
+  conformance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: mgba-emu/suite
+          ref: aac98dca785eaec3932af217aa658275737a8ed8
+          path: external/test-suites/mgba-suite
+          persist-credentials: false
+      - name: Build the pinned public ROM from source
+        run: |
+          output="$GITHUB_WORKSPACE/build/test-suite-build/mgba-suite"
+          mkdir -p "$output"
+          git -C external/test-suites/mgba-suite archive HEAD | tar -x -C "$output"
+          docker run --rm --network none -v "$output:/work" -w /work \
+            devkitpro/devkitarm@sha256:4debd5b33cf4361a557b6bf3be5ff823804868125ce1429912f1a4e773e7ac5d \
+            make -j2
+          cd "$output"
+          test -s suite.gba
+          test -s suite.elf
+          test -s LICENSE
+          sha256sum suite.gba suite.elf LICENSE > SHA256SUMS
+          sha256sum --check SHA256SUMS
+      - name: Preserve the pinned public fixture and its matching symbols
+        uses: actions/upload-artifact@v7
+        with:
+          name: mgba-suite-aac98dc-${{ github.run_id }}
+          if-no-files-found: error
+          path: |
+            build/test-suite-build/mgba-suite/suite.gba
+            build/test-suite-build/mgba-suite/suite.elf
+            build/test-suite-build/mgba-suite/LICENSE
+            build/test-suite-build/mgba-suite/SHA256SUMS
+      - name: Numeric hardware suites
+        shell: pwsh
+        run: ./tools/run-mgba-suite.ps1 -Suite all -TraceFirstFailure -FailOnRed
+      - name: Reject one-step video evidence
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $output = @(pwsh -NoProfile -File ./tools/run-video-suite-all.ps1 -MaxSteps 1)
+          $exitCode = $LASTEXITCODE
+          $output | Write-Output
+          $stepLimits = @($output | Where-Object { $_ -match "RED \(video oracle runner_stop_reason=max_steps, expected video_probe\)$" })
+          if ($exitCode -ne 1 -or $output -notcontains "run-video-suite-all: RED (0/7)" -or $stepLimits.Count -ne 7) {
+              throw "One-step control must execute all seven views and reject each at the step limit"
+          }
+          exit 0
+      - name: Timed video comparisons
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: ./tools/run-video-suite-all.ps1 -FailOnRed
+      - name: Preserve public suite results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: public-conformance-${{ github.sha }}
+          path: build/test-results/

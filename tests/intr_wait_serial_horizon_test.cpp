@@ -100,9 +100,10 @@ int main() {
     cpu.set_register(0, 0);  // r0: do not discard old flags
     cpu.set_register(1, irq_bit(InterruptSource::serial));  // r1: wait mask
     interrupts.write_interrupt_enable(irq_bit(InterruptSource::serial));
-    interrupts.write_ime(0);  // keep the wake deterministic (no IRQ vector)
+    interrupts.write_ime(0);  // IntrWait enables IME itself.
     if (preset_serial_flag) {
-      interrupts.request(InterruptSource::serial);
+      expect(memory.write16(gba::core::BiosHleConstants::kInterruptCheckFlags,
+                            irq_bit(InterruptSource::serial)), "seed BIOS serial flag");
     }
   };
 
@@ -110,11 +111,10 @@ int main() {
   // Its cost is exactly the SWI fetch device cycles plus the IntrWait return
   // device cycles, which calibrates the runs below without hardcoding either.
   seed(true);
-  const std::uint64_t control_before = scheduler.scheduler_cycles();
-  [[maybe_unused]] const CoreSchedulerFetchStepResult control_step =
-      scheduler.step_from_pc();
-  const std::uint64_t control_delta =
-      scheduler.scheduler_cycles() - control_before;
+  const auto control = scheduler.step_from_pc();
+  expect(control.instruction == kThumbSwi4 && scheduler.save_state().hle_work_frames.empty() &&
+             memory.read16(gba::core::BiosHleConstants::kInterruptCheckFlags) == 0,
+         "a pre-existing guest flag is consumed immediately");
 
   // Seeds an in-flight normal 8-bit serial transfer whose completion edge sits
   // `remaining` cycles into the wait, pre-ticking away the rest so the edge
@@ -133,12 +133,14 @@ int main() {
            "serial transfer is still in flight when IntrWait begins");
 
     const std::uint64_t before = scheduler.scheduler_cycles();
+    expect(scheduler.step_from_pc().instruction == kThumbSwi4, "fetch IntrWait");
     const CoreSchedulerFetchStepResult result = scheduler.step_from_pc();
     const std::uint64_t delta = scheduler.scheduler_cycles() - before;
 
     expect(result.step.has_value() &&
                result.step->cpu_step.status == ExecuteStatus::executed,
            "serial-horizon IntrWait executes");
+    expect(result.step->irq_serviced && cpu.register_value(15) == 0x18, "serial IRQ admitted");
     expect(interrupts.requested(InterruptSource::serial),
            "serial transfer requests its IRQ exactly when it completes");
     expect(!io.sio_transfer_active() && io.sio_transfer_cycles_remaining() == 0,
@@ -154,16 +156,8 @@ int main() {
   const std::uint64_t delta_b = run_serial(kEdgeB);
   const std::uint64_t delta_c = run_serial(kEdgeC);
 
-  // The wait's spin is the run cost minus the calibrated fetch+return cost. It
-  // must equal the distance from the (post-fetch) transfer state to the
-  // completion edge: strictly positive (the edge was not crossed by the fetch)
-  // and strictly shorter than a coarse chunk (the horizon bounded it).
-  const std::uint64_t spin_a = delta_a - control_delta;
-  expect(spin_a > 0U, "IntrWait actually spins to reach the serial edge");
-  expect(spin_a < kCoarseBatchCycles,
-         "serial horizon bounds the chunk below the coarse batching window");
-  expect(spin_a < kEdgeA,
-         "wake occurs at the completion edge, not after overrunning it");
+  expect(delta_a >= kEdgeA && delta_a < kCoarseBatchCycles,
+         "serial IRQ admission falls after the completion edge and before coarse overshoot");
 
   // Exactness is self-calibrating: shifting the edge deeper into the window must
   // move the wake by exactly the same number of cycles. Coarse-only batching

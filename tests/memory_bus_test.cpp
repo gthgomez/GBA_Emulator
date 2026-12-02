@@ -862,6 +862,26 @@ int main() {
                   "byte store to read-only VCOUNT lane leaves DISPSTAT untouched");
     expect_read16(io_bus, IoRegisters::kVcount, 159,
                   "read-only VCOUNT keeps its live value after merged write rejection");
+
+    expect(io_bus.write32(0x06010000, 0x31592784), "seed graphics memory before changing mode");
+    expect(io_bus.write16(0x06014000, 0x0405), "seed bitmap OBJ memory");
+    expect_read32(io_bus, 0x06018000, 0x31592784, "tile mode has the full upper mirror");
+    expect(io_bus.write16(IoRegisters::kDispcnt, 4), "enable bitmap mode through the bus");
+    expect_read(io_bus, 0x06018001, 0, "bitmap mode disables reads in the lower half of the upper mirror");
+    expect_read16(io_bus, 0x06038000, 0, "the disabled bitmap window repeats every 128 KiB");
+    expect_read32(io_bus, 0x06018000, 0, "bitmap mode disables word reads in the same window");
+    expect(io_bus.write16(0x06018000, 0xAAAA), "disabled window accepts a halfword bus operation");
+    expect(io_bus.write32(0x06038000, 0xCCCCBBBB), "disabled window accepts a word bus operation");
+    expect_read32(io_bus, 0x06010000, 0x31592784, "disabled-window writes preserve bitmap pixels");
+    expect(io_bus.write8(0x06013FFF, 0x8D), "last bitmap BG byte write is accepted");
+    expect_read16(io_bus, 0x06013FFE, 0x8D8D, "bitmap BG bytes duplicate into halves");
+    expect(io_bus.write8(0x06014000, 0xBF), "bitmap OBJ byte write is ignored");
+    expect_read16(io_bus, 0x06014000, 0x0405, "bitmap OBJ bytes preserve the prior value");
+    expect_read16(io_bus, 0x0601C000, 0x0405, "upper OBJ mirror remains visible in bitmap mode");
+    expect(io_bus.write16(IoRegisters::kDispcnt, 0), "return to tile mode");
+    expect_read32(io_bus, 0x06018000, 0x31592784, "tile mode restores mirroring without erasing pixels");
+    expect(io_bus.write8(0x06013FFF, 0xAE), "tile OBJ byte writes remain ignored");
+    expect_read16(io_bus, 0x06013FFE, 0x8D8D, "the byte-store boundary follows DISPCNT");
   }
 
   {

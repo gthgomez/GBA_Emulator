@@ -52,10 +52,10 @@ class PpuSpriteFetcher {
   static constexpr std::uint16_t kSpriteCount = 128;
 
   [[nodiscard]] static std::optional<SpriteAttributes> read_sprite(
-      const MemoryBus& memory, std::uint16_t index);
+      const MemoryBus& memory, std::uint16_t index, const MemoryBus::Oam* evaluated_oam = nullptr);
   [[nodiscard]] static std::optional<SpritePixel> fetch_sprite_pixel(
       const MemoryBus& memory, const SpriteAttributes& sprite, std::uint8_t local_x,
-      std::uint8_t local_y, bool character_mapping_1d);
+      std::uint8_t local_y, bool character_mapping_1d, const MemoryBus::Oam* evaluated_oam = nullptr);
 };
 
 }  // namespace gba::core

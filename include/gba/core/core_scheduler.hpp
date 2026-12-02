@@ -27,6 +27,7 @@ struct CoreDeviceTickResult {
   std::uint32_t apu_timer_events = 0;
   DirectSoundTimerResult last_direct_sound = {};
   DmaRunResult triggered_dma = {};
+  DmaRunResult immediate_dma = {};
 };
 
 // Presentation only: not part of CoreSchedulerState or a guest save state.
@@ -104,6 +105,8 @@ struct HleIrqFrame {
 struct HleWorkFrame {
   std::uint64_t remaining_cycles = 0;
   std::uint32_t owner_irq_depth = 0;
+  std::optional<std::uint16_t> interrupt_mask = std::nullopt;
+  bool restore_irq_disable = false;
 };
 
 struct CoreSchedulerState {
@@ -168,6 +171,7 @@ class CoreScheduler {
   CoreScanlineObserver set_scanline_observer(CoreScanlineObserver observer);
 
   [[nodiscard]] CoreDeviceTickResult advance_devices(std::uint32_t cycles);
+  [[nodiscard]] DmaRunResult run_ready_immediate_dma();
   [[nodiscard]] DmaRunResult run_immediate_dma();
   [[nodiscard]] bool service_pending_irq(
       bool from_data_access = false,
@@ -237,7 +241,8 @@ class CoreScheduler {
                                                  bool& sequential,
                                                  bool& prefetch_enabled,
                                                  bool& prefetch_hit,
-                                                 bool& boundary_forced_nonsequential);
+                                                 bool& boundary_forced_nonsequential,
+                                                 DmaRunResult* immediate_dma = nullptr);
   void refill_prefetch_after_step(std::uint32_t fetch_address, std::uint8_t width_bytes,
                                   const CoreSchedulerStepResult& step,
                                   std::uint32_t extra_refill_cycles = 0);
@@ -252,7 +257,7 @@ class CoreScheduler {
   // without overshooting a wake edge. Always >= 1.
   [[nodiscard]] std::uint32_t intr_wait_batch_cycles(std::uint16_t mask) const;
   [[nodiscard]] std::uint32_t intr_wait_timer_horizon_cycles(std::uint16_t mask) const;
-  [[nodiscard]] std::uint32_t intr_wait_ppu_horizon_cycles(std::uint16_t mask) const;
+  [[nodiscard]] std::uint32_t intr_wait_ppu_horizon_cycles(std::uint16_t mask, std::uint16_t dma_edges) const;
   [[nodiscard]] std::uint32_t intr_wait_serial_horizon_cycles(std::uint16_t mask) const;
   void update_auto_irq_latency(std::uint32_t elapsed_cycles);
   [[nodiscard]] bool auto_irq_ready() const;
@@ -268,7 +273,6 @@ class CoreScheduler {
       std::uint16_t instruction, std::uint32_t fetch_address);
   [[nodiscard]] ArmStepResult execute_hle_swi(BiosSwiCall call,
                                               std::uint32_t fetch_address);
-  [[nodiscard]] bool wait_for_interrupt_mask(std::uint16_t mask, bool discard_old_flags);
   // Returns nullopt on failure, otherwise the device cycles already consumed
   // by chunked advancement during the copy (deducted from the SWI's charged
   // cycles to preserve final-cycle totals).
@@ -280,6 +284,8 @@ class CoreScheduler {
   [[nodiscard]] std::uint64_t hle_memory_cycles(std::uint32_t address,
                                                AccessWidth width, bool load) const;
   [[nodiscard]] std::uint32_t hle_irq_depth() const;
+  void finish_interrupt_wait_after_irq();
+  [[nodiscard]] bool wake_from_halt_if_irq_pending(CoreDeviceTickResult& devices);
   void queue_hle_work(std::uint64_t cycles);
   [[nodiscard]] std::optional<CoreSchedulerStepResult> advance_hle_work();
   [[nodiscard]] std::optional<CoreSchedulerFetchStepResult> step_hle_work_from_pc();

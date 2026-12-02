@@ -37,9 +37,7 @@ function Assert-NativeExitCode {
     )
 
     if ($LASTEXITCODE -ne $Expected) {
-        Write-Host ""
-        Write-Host "run-core-tests: FAIL ($Step exited with $LASTEXITCODE)"
-        exit $LASTEXITCODE
+        throw "$Step exited with $LASTEXITCODE"
     }
 }
 
@@ -758,18 +756,19 @@ $compileElapsed = [TimeSpan]::Zero
 $runElapsed = [TimeSpan]::Zero
 $totalTests = $coreTests.Count
 $index = 0
+$failedTests = @()
 
 Write-Host "run-core-tests: starting $totalTests core verifiers (ROM video smoke: $(if ($IncludeRomVideoSmoke) { 'ON' } else { 'OFF (default)' }), sanitizers: $(if ($Sanitize) { 'ON' } else { 'OFF (default)' }))"
 
 foreach ($test in $coreTests) {
     $index++
-    Invoke-CoreTest `
-        -Name $test.Name `
-        -Sources $test.Sources `
-        -Index $index `
-        -Total $totalTests `
-        -CompileElapsed ([ref]$compileElapsed) `
-        -RunElapsed ([ref]$runElapsed)
+    try {
+        Invoke-CoreTest -Name $test.Name -Sources $test.Sources -Index $index -Total $totalTests `
+            -CompileElapsed ([ref]$compileElapsed) -RunElapsed ([ref]$runElapsed)
+    } catch {
+        $failedTests += $test.Name
+        Write-Host "[$index/$totalTests] FAIL $($test.Name): $_"
+    }
 }
 
 $smokeElapsed = [TimeSpan]::Zero
@@ -794,6 +793,11 @@ if ($IncludeRomVideoSmoke) {
 }
 
 $overallSw.Stop()
+
+if ($failedTests.Count) {
+    Write-Host "run-core-tests: FAIL ($($failedTests.Count)/$totalTests verifiers failed: $($failedTests -join ', '))"
+    exit 1
+}
 
 function Format-Seconds {
     param([TimeSpan]$Duration)

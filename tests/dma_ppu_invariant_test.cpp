@@ -36,28 +36,28 @@ void test_raster_event_ordering(bool long_dma) {
                                     static_cast<std::uint16_t>(line + 1U)),
            "bulk raster scroll table seeds");
   }
-  // DMA1 scrolls once per visible HBlank, including HBlanks crossed by DMA0.
-  session->dma().write_source(1, 0x02000000U);
-  session->dma().write_destination(1, 0x04000010U);
-  session->dma().write_word_count(1, 1);
-  session->dma().write_control(1, 0xA240U);
+  // DMA0 scrolls once per visible HBlank, including HBlanks crossed by lower-priority DMA1.
+  session->dma().write_source(0, 0x02000000U);
+  session->dma().write_destination(0, 0x04000010U);
+  session->dma().write_word_count(0, 1);
+  session->dma().write_control(0, 0xA240U);
   if (long_dma) {
-    session->dma().write_source(0, 0x02001000U);
-    session->dma().write_destination(0, 0x03000000U);
-    session->dma().write_word_count(0, 400);
-    session->dma().write_control(0, 0xA000U);  // One shot; spans a scanline.
+    session->dma().write_source(1, 0x02001000U);
+    session->dma().write_destination(1, 0x03000000U);
+    session->dma().write_word_count(1, 400);
+    session->dma().write_control(1, 0xA000U);  // One shot; spans a scanline.
   }
   (void)session->scheduler().advance_devices(959);
   expect(trace.lines.empty(), "cycle 959 has no completed visible row");
   (void)session->scheduler().advance_devices(1);
   expect(trace.lines.size() == 1 && trace.scroll[0] == 0,
          "cycle 960 completes row zero with initial scroll");
-  (void)session->scheduler().advance_devices(43);
+  (void)session->scheduler().advance_devices(45);
   expect(session->ppu().render_control().bg_scroll_x[0] == 0,
-         "cycle 1003 has not run HBlank DMA");
+         "cycle 1005 has not run HBlank DMA");
   const auto edge = session->scheduler().advance_devices(1);
   expect(session->ppu().render_control().bg_scroll_x[0] >= 1,
-         "cycle 1004 triggers HBlank DMA");
+         "cycle 1006 triggers HBlank DMA");
   if (long_dma) {
     expect(edge.triggered_dma.units_transferred >= 402,
            "long DMA crosses a second HBlank and triggers its scroll transfer");
@@ -106,6 +106,62 @@ void test_long_dma_with_many_hblanks() {
   expect(session->scheduler().scheduler_cycles() ==
              PpuTiming::kHblankFlagCycles + result.triggered_dma.bus_cycles,
          "all long DMA time remains charged");
+}
+
+void test_lower_priority_raster_waits_for_the_bus(bool immediate) {
+  using namespace gba::core;
+  auto session = std::make_unique<CoreSession>();
+  RasterTrace trace{session.get(), {}, {}};
+  session->scheduler().set_scanline_observer({&trace, trace_scanline});
+  expect(session->memory().write16(0x02000000, 7), "deferred scroll source");
+  session->dma().write_source(3, 0x02000000);
+  session->dma().write_destination(3, 0x04000010);
+  session->dma().write_word_count(3, 1);
+  session->dma().write_control(3, 0xA240);  // Repeating HBlank scroll.
+  session->dma().write_source(0, 0x02001000);
+  session->dma().write_destination(0, 0x02002000);
+  session->dma().write_word_count(0, 1000);
+  session->dma().write_control(0, immediate ? 0x8540 : 0xA540);
+  const auto tick = session->scheduler().advance_devices(
+      immediate ? session->dma().cycles_until_immediate_ready() : PpuTiming::kHblankFlagCycles);
+  expect(trace.scroll.size() > 3, "DMA0 holds the bus across several lines");
+  for (const auto scroll : trace.scroll) {
+    expect(scroll == 0, "DMA3 cannot write scroll while DMA0 holds the bus");
+  }
+  expect(tick.immediate_dma.channels_executed == (immediate ? 1 : 0) &&
+             tick.triggered_dma.units_transferred == (immediate ? 1U : 1001U) &&
+             session->ppu().render_control().bg_scroll_x[0] == 7,
+         "the latched lower-priority request runs once after DMA0");
+}
+
+void test_fifo_refill_during_a_bulk_interval() {
+  using namespace gba::core;
+  const auto run = [](std::uint32_t interval) {
+    auto session = std::make_unique<CoreSession>();
+    session->apu().write_soundcnt_x(0x0080);
+    session->apu().write_soundcnt_h(0x0304);
+    for (std::uint32_t i = 0; i < 128; ++i) {
+      expect(session->memory().write32(0x02000000 + 4 * i, i * 0x01010101U),
+             "seed PCM DMA source");
+    }
+    session->dma().write_source(1, 0x02000000);
+    session->dma().write_destination(1, 0x040000A0);
+    session->dma().write_control(1, 0xB640);  // Repeating FIFO A.
+    session->timers().write_reload(0, 0xFF80);
+    session->timers().write_control(0, 0x0080);
+    for (std::uint32_t i = 0; i < 5000; i += interval) {
+      (void)session->scheduler().advance_devices(interval);
+    }
+    return session;
+  };
+  const auto scalar = run(1);
+  const auto bulk = run(5000);
+  expect(scalar->dma().save_state().channels[1].current_source > 0x02000020,
+         "fixture consumes multiple FIFO DMA bursts");
+  expect(scalar->dma().state_hash() == bulk->dma().state_hash() &&
+             scalar->apu().state_hash() == bulk->apu().state_hash() &&
+             scalar->scheduler().scheduler_cycles() == bulk->scheduler().scheduler_cycles(),
+         "bulk clocking preserves the sample stream and every FIFO DMA charge");
 }
 
 }  // namespace
@@ -391,9 +447,10 @@ int main() {
   }
 
   // ==================================================================
-  // Test 6 — DMA crosses HBlank boundary (cycle 960)
+  constexpr auto cycles_to_hblank = PpuTiming::kHblankFlagCycles - 955U;
+  // Test 6 — DMA crosses the HBlank flag and transfer edge
   //
-  // Start DMA just before HBlank (cycle 955). DMA bus_cycles should
+  // Arm DMA near the end of HDraw. DMA bus_cycles should
   // advance PPU past the HBlank transition. Verify PPU state reflects
   // the crossing.
   // ==================================================================
@@ -413,29 +470,29 @@ int main() {
     session->cpu().set_register(Arm7tdmi::kPc, 0x08000000U);
     expect(session->cpu().set_cpsr(0x00000030U), "Thumb user mode");
 
-    // Set up HBlank DMA with enough transfers to cross cycle 960
+    // Arm one HBlank transfer.
     expect(session->memory().write16(0x02000000U, 0xCAFEU), "HBlank-cross DMA seed");
     session->dma().write_source(0, 0x02000000U);
     session->dma().write_destination(0, 0x03000000U);
     session->dma().write_word_count(0, 1);
     session->dma().write_control(0, 0xA000U);  // HBlank, enable
 
-    // Advance to just before HBlank (cycle 955)
+    // Start before visible drawing completes.
     (void)session->scheduler().advance_devices(955);
     expect(!session->ppu().hblank(), "PPU not in HBlank at cycle 955");
 
-    // Fire HBlank by advancing 5 more cycles
+    // Advance to the HBlank transfer edge.
     const CoreDeviceTickResult hblank_tick =
-        session->scheduler().advance_devices(49);
+        session->scheduler().advance_devices(cycles_to_hblank);
 
     // DMA should have fired
     expect(hblank_tick.triggered_dma.channels_executed == 1,
            "HBlank DMA fires at HBlank boundary");
 
-    // PPU should have advanced past HBlank entry (cycle 960)
+    // PPU should have advanced past HBlank entry.
     // The DMA bus_cycles advance the PPU further
-    expect(session->ppu().line_cycle() >= 960,
-           "PPU crossed HBlank boundary (cycle >= 960)");
+    expect(session->ppu().line_cycle() >= PpuTiming::kHblankFlagCycles,
+           "PPU crossed the HBlank flag edge");
   }
 
   // ==================================================================
@@ -467,14 +524,14 @@ int main() {
     session->dma().write_word_count(0, 256);  // 256 units = large DMA
     session->dma().write_control(0, 0xA000U);  // HBlank, enable
 
-    // Advance to just before HBlank (cycle 955)
+    // Start before visible drawing completes.
     (void)session->scheduler().advance_devices(955);
     const std::uint16_t line_before_hblank = session->ppu().vcount();
     expect(line_before_hblank == 0, "PPU on line 0 before HBlank");
 
-    // Fire HBlank (5 cycles to reach cycle 960)
+    // Advance to the HBlank transfer edge.
     const CoreDeviceTickResult rollover_tick =
-        session->scheduler().advance_devices(49);
+        session->scheduler().advance_devices(cycles_to_hblank);
 
     // DMA should have fired with enough bus_cycles to cross line boundary
     const std::uint16_t line_after_dma = session->ppu().vcount();
@@ -489,12 +546,12 @@ int main() {
            "HBlank DMA fires at HBlank boundary");
 
     // Precondition made explicit: this DMA's transfer must outlast one HBlank
-    // window (kCyclesPerLine - kVisibleCycles = 272); otherwise the
+    // window (kCyclesPerLine - kHblankFlagCycles); otherwise the
     // line-crossing scenario cannot occur at all. Gating the headline
     // assertion behind a runtime `if` let it silently skip in that case;
     // both checks are now unconditional so an undersized fixture fails loudly.
     const std::uint32_t hblank_duration =
-        PpuTiming::kCyclesPerLine - PpuTiming::kVisibleCycles;
+        PpuTiming::kCyclesPerLine - PpuTiming::kHblankFlagCycles;
     expect(rollover_tick.triggered_dma.bus_cycles > hblank_duration,
            "Test 7 precondition: DMA bus_cycles exceed HBlank window");
     expect(line_after_dma > 0,
@@ -546,9 +603,9 @@ int main() {
     session->dma().write_word_count(0, 512);  // 512 units = very large DMA
     session->dma().write_control(0, 0xA000U);  // HBlank, enable
 
-    // Fire HBlank (5 cycles to reach cycle 960)
+    // Advance to the HBlank transfer edge.
     const CoreDeviceTickResult vblank_cross_tick =
-        session->scheduler().advance_devices(49);
+        session->scheduler().advance_devices(cycles_to_hblank);
 
     // DMA should have fired
     expect(vblank_cross_tick.triggered_dma.channels_executed >= 1,
@@ -635,7 +692,7 @@ int main() {
     const std::uint16_t timer_before_nested =
         session->timers().counter(0);
     const CoreDeviceTickResult nested_tick =
-        session->scheduler().advance_devices(49);
+        session->scheduler().advance_devices(cycles_to_hblank);
 
     // HBlank DMA should have fired
     expect(nested_tick.triggered_dma.channels_executed >= 1,
@@ -663,7 +720,7 @@ int main() {
     // CPU interval (5 cycles) plus every drained DMA cycle, modulo 16-bit wrap.
     const std::uint16_t timer_after_nested = session->timers().counter(0);
     const std::uint32_t timer_delta =
-        49U + nested_tick.triggered_dma.bus_cycles;
+        cycles_to_hblank + nested_tick.triggered_dma.bus_cycles;
     const std::uint16_t expected_timer_after = static_cast<std::uint16_t>(
         static_cast<std::uint32_t>(timer_before_nested) + timer_delta);
 
@@ -722,7 +779,7 @@ int main() {
 
     // Fire HBlank
     const CoreDeviceTickResult timer_dma_tick =
-        session->scheduler().advance_devices(49);
+        session->scheduler().advance_devices(cycles_to_hblank);
 
     // DMA should have fired
     expect(timer_dma_tick.triggered_dma.channels_executed >= 1,
@@ -744,7 +801,7 @@ int main() {
       const std::uint16_t timer_reload = session->timers().reload(0);
       const std::uint32_t timer_period = 65536U - timer_reload;
       const std::uint32_t window_ticks =
-          49U + timer_dma_tick.triggered_dma.bus_cycles;
+          cycles_to_hblank + timer_dma_tick.triggered_dma.bus_cycles;
       const std::uint32_t ticks_to_first_overflow =
           65536U - static_cast<std::uint32_t>(timer_before);
       std::uint16_t expected_timer_after;
@@ -810,7 +867,7 @@ int main() {
 
     // Fire HBlank
     const CoreDeviceTickResult sync_tick =
-        session->scheduler().advance_devices(49);
+        session->scheduler().advance_devices(cycles_to_hblank);
 
     // Verify synchronization
     const std::uint64_t final_sched = session->scheduler().scheduler_cycles();
@@ -822,7 +879,7 @@ int main() {
            "Scheduler and timer clocks synchronized after DMA");
 
     // PPU should have advanced past HBlank entry
-    expect(session->ppu().line_cycle() >= 960 || session->ppu().vcount() > 0,
+    expect(session->ppu().line_cycle() >= PpuTiming::kHblankFlagCycles || session->ppu().vcount() > 0,
            "PPU advanced through DMA cycles");
 
     std::cout << "  Clock sync: scheduler=" << sched_lo
@@ -835,6 +892,9 @@ int main() {
   test_raster_event_ordering(false);
   test_raster_event_ordering(true);
   test_long_dma_with_many_hblanks();
+  test_lower_priority_raster_waits_for_the_bus(true);
+  test_lower_priority_raster_waits_for_the_bus(false);
+  test_fifo_refill_during_a_bulk_interval();
   std::cout << "dma_ppu_invariant_test: PASS\n";
   return 0;
 }

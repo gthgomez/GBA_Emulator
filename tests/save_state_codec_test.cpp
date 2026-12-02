@@ -58,6 +58,7 @@ void wave_integrity_test() {
   // Golden hash from the v4 encoder for this nonzero two-bank wave fixture.
   for (const unsigned version : {3U, 4U}) {
     auto legacy = encoded;
+    legacy.pop_back(); // The vertical window latch was added in v7.
     legacy.resize(legacy.size() - 4); // Pending-work count was added in v6.
     legacy[4] = version;
     constexpr std::uint64_t legacy_hash = 839431053314699171ULL;
@@ -71,17 +72,142 @@ void wave_integrity_test() {
   }
   auto version5 = encoded;
   version5[4] = 5;
-  version5.resize(version5.size() - 4);
+  version5.resize(version5.size() - 5);
   expect(SaveStateCodec::decode_into(*target, version5).status ==
              SaveStateDecodeStatus::ok,
          "v5 full-word hash snapshot remains readable");
   expect(target->state_hash() == source->state_hash(),
          "v5 state migrates without pending work");
+  auto version6 = encoded;
+  version6[4] = 6;
+  version6.pop_back();
+  expect(SaveStateCodec::decode_into(*target, version6).status ==
+             SaveStateDecodeStatus::ok,
+         "v6 snapshot remains readable");
+  expect(target->state_hash() == source->state_hash(), "v6 state without windows is unchanged");
+}
+
+void window_latch_test() {
+  using namespace gba::core;
+  auto source = std::make_unique<CoreSession>();
+  auto target = std::make_unique<CoreSession>();
+  expect(source->ppu().write_lcd_control(0x04000046, 0x50E4), "set a window with unreachable bottom");
+  source->ppu().tick(PpuTiming::kCyclesPerFrame, source->interrupts());
+  expect(source->ppu().scanline_render_control().vertical_window_mask == 2,
+         "the still-active window carries into the next frame");
+  const auto blob = SaveStateCodec::encode(*source);
+  expect(SaveStateCodec::decode_into(*target, blob).status == SaveStateDecodeStatus::ok,
+         "active windows survive a new snapshot");
+  expect(target->state_hash() == source->state_hash(), "restored window latch is in machine hash");
+  expect(target->ppu().scanline_render_control().vertical_window_mask == 2,
+         "restore retains the active window before reaching its start again");
+  auto damaged = blob;
+  damaged.back() ^= 1;
+  expect(SaveStateCodec::decode_into(*target, damaged).status == SaveStateDecodeStatus::state_hash_mismatch,
+         "window latch corruption is detected before changing the target");
+  damaged.back() = 4;
+  expect(SaveStateCodec::decode_into(*target, damaged).status == SaveStateDecodeStatus::restore_rejected,
+         "reject reserved latch bits before changing the target");
+  expect(target->state_hash() == source->state_hash(), "a bad latch leaves the target untouched");
+
+  auto old_ppu = source->ppu().save_state();
+  old_ppu.vertical_window_mask = 0;
+  expect(source->ppu().load_state(old_ppu), "clear the derived latch for a v6 fixture");
+  auto legacy = SaveStateCodec::encode(*source);
+  legacy[4] = 6;
+  legacy.pop_back();
+  expect(SaveStateCodec::decode_into(*target, legacy).status == SaveStateDecodeStatus::ok,
+         "v6 verifies the historical hash before restoring the derived latch");
+  expect(target->ppu().scanline_render_control().vertical_window_mask == 2,
+         "v6 derives a window that stayed open across frame wrap");
+}
+void display_history_snapshot_test() {
+  using namespace gba::core;
+  auto source = std::make_unique<CoreSession>();
+  auto target = std::make_unique<CoreSession>();
+  auto& ppu = source->ppu();
+  auto& irq = source->interrupts();
+  expect(ppu.write_lcd_control(0x04000000, 0x0403), "arm bitmap BG2");
+  expect(ppu.write_lcd_control(0x04000022, 0xFF00), "set negative affine row step");
+  ppu.tick(2 * PpuTiming::kCyclesPerLine + 39, irq);
+  expect((ppu.scanline_render_control().dispcnt & 0x0400) == 0, "enable awaits third sample");
+  ppu.tick(1, irq);
+  expect((ppu.scanline_render_control().dispcnt & 0x0400) != 0, "enable matures at the sample");
+  expect(ppu.write_lcd_control(0x04000028, 0x1200), "write current line reference");
+  expect(ppu.scanline_render_control().bg_reference_x[2] == 0x1200, "reload current scanline");
+  ppu.tick(PpuTiming::kHblankFlagCycles - 40, irq);
+  expect(ppu.scanline_render_control().bg_reference_x[2] == 0x1100, "subtract one row step");
+  expect(ppu.write_lcd_control(0x04000028, 0x0500), "rewrite during HBlank");
+  expect(source->memory().write16(0x07000000, 17), "write sprite attribute before evaluation");
+  ppu.latch_oam(source->memory().oam());
+  expect(source->memory().write16(0x07000000, 35), "overwrite live OAM after evaluation");
+  const auto bytes = SaveStateCodec::encode(*source);
+  expect(SaveStateCodec::decode_into(*target, bytes).status == SaveStateDecodeStatus::ok &&
+             target->state_hash() == source->state_hash(), "codec restores display pipeline");
+  expect(target->ppu().evaluated_oam() && (*target->ppu().evaluated_oam())[0] == 17 &&
+             target->memory().oam()[0] == 35, "evaluated and live OAM stay distinct");
+  for (auto* machine : {source.get(), target.get()}) {
+    machine->ppu().tick(PpuTiming::kCyclesPerLine - PpuTiming::kHblankFlagCycles,
+                        machine->interrupts());
+    expect(machine->ppu().scanline_render_control().bg_reference_x[2] == 0x0500,
+           "HBlank rewrite sets next line directly");
+    expect(machine->ppu().write_lcd_control(0x04000000, 3), "clear BG2");
+    expect((machine->ppu().scanline_render_control().dispcnt & 0x0400) == 0,
+           "disable gates current line immediately");
+  }
+  expect(target->state_hash() == source->state_hash(), "subsequent display state replays");
+  auto corrupt = bytes;
+  corrupt[corrupt.size() - 18] ^= 0x80;  // Last byte of evaluated OAM.
+  const auto before = target->state_hash();
+  expect(SaveStateCodec::decode_into(*target, corrupt).status == SaveStateDecodeStatus::state_hash_mismatch &&
+             target->state_hash() == before, "damaged evaluated OAM cannot mutate running session");
+}
+
+void interrupt_wait_snapshot_test() {
+  using namespace gba::core;
+  auto source = std::make_unique<CoreSession>();
+  auto restored = std::make_unique<CoreSession>();
+  source->configure_for_game_boot();
+  constexpr auto code = 0x03001000U;
+  expect(source->memory().write32(code, 0xEF040000), "seed ARM IntrWait");
+  expect(source->cpu().set_cpsr(0x9F), "start with IRQs masked");
+  source->cpu().set_register(15, code);
+  source->cpu().set_register(1, 0x80);
+  expect(source->step().instruction == 0xEF040000, "enter real fetched wait");
+  const auto payload = SaveStateCodec::encode(*source);
+  expect(SaveStateCodec::decode_into(*restored, payload).status == SaveStateDecodeStatus::ok,
+         "restore pending BIOS wait");
+  auto work = restored->scheduler().save_state().hle_work_frames;
+  expect(work.size() == 1 && work.back().interrupt_mask == 0x80 && work.back().restore_irq_disable,
+         "restore the wait mask and interrupted CPSR.I");
+  for (int i = 0; i < 3; ++i) {
+    const auto step = source->step();
+    expect(step.step && !step.instruction && !step.fetch_failed,
+           "disabled IRQ source yields a host frame without fetching from the caller");
+    expect(restored->step().step.has_value() && restored->state_hash() == source->state_hash(),
+           "an indefinitely waiting snapshot remains deterministic");
+  }
+  // A v7 encoder wrote only the count, remaining cycles and owner depth.
+  auto scheduler = source->scheduler().save_state();
+  scheduler.hle_work_frames = {{37, 0}};
+  source->scheduler().load_state(scheduler);
+  auto legacy_display = source->ppu().save_state();
+  legacy_display.evaluated_oam.reset();  // v7 had no OAM evaluation history.
+  expect(source->ppu().load_state(legacy_display), "reconstruct historical PPU fields");
+  auto v7 = SaveStateCodec::encode(*source);
+  v7[4] = 7;
+  v7.erase(v7.end() - 2);
+  expect(SaveStateCodec::decode_into(*restored, v7).status == SaveStateDecodeStatus::ok &&
+             restored->state_hash() == source->state_hash(),
+         "v7 active decompression resumes with no interrupt wait");
 }
 }  // namespace
 
 int main() {
+  display_history_snapshot_test();
+  interrupt_wait_snapshot_test();
   wave_integrity_test();
+  window_latch_test();
   using gba::core::Arm7tdmi;
   using gba::core::CoreRunStopReason;
   using gba::core::CoreSession;

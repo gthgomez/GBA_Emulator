@@ -2,6 +2,7 @@
 """Exercise save-type selection through the real host using synthetic ROMs only."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -153,7 +154,8 @@ def main():
         assert "presentation intervals (count=3," in timing_result.stderr, timing_result.stderr
         run("--rom", idle, "--headless", "--frames", 1, "--frame-timing",
             code=2, message="--frame-timing requires play mode")
-        interactive_save = interactive_saves / (idle.name + ".sav")
+        interactive_save = interactive_saves / (hashlib.sha256(idle.read_bytes()).hexdigest()
+                                                 + ".sram32k.sav")
         saved_before_refusals = interactive_save.read_bytes()
         run("--rom", eeprom, "--save-type", "sram32k", "--save-directory", interactive_saves,
             "--load-state", state, "--quit-after", 4, code=3, message="different ROM")

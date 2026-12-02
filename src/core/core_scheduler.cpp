@@ -21,7 +21,6 @@ namespace {
 constexpr std::uint32_t kGamePakSequentialBoundary = 128U * 1024U;
 constexpr std::uint32_t kGamePakInlineLiteralWindowBytes = 256U;
 constexpr std::uint8_t kPrefetchBufferCapacityHalfwords = 8;
-constexpr std::uint32_t kMaxBiosWaitCycles = 280896U * 2U;
 // IntrWait/Halt busy-spin batches device advancement into chunks of up to
 // this many cycles; each chunk is shrunk to the next potential wake edge so
 // wake phases stay identical to legacy 1-cycle polling (see
@@ -876,7 +875,9 @@ void merge_device_ticks(CoreDeviceTickResult& target,
     target.apu_frame_step = source.apu_frame_step;
   }
   target.apu_timer_events += source.apu_timer_events;
-  target.last_direct_sound = source.last_direct_sound;
+  if (source.apu_timer_events != 0) {
+    target.last_direct_sound = source.last_direct_sound;
+  }
   target.triggered_dma.channels_executed = static_cast<std::uint8_t>(
       std::min<std::uint32_t>(255U, target.triggered_dma.channels_executed +
                                         source.triggered_dma.channels_executed));
@@ -884,6 +885,21 @@ void merge_device_ticks(CoreDeviceTickResult& target,
   target.triggered_dma.bus_cycles += source.triggered_dma.bus_cycles;
   target.triggered_dma.unsupported_request =
        target.triggered_dma.unsupported_request || source.triggered_dma.unsupported_request;
+  target.immediate_dma.channels_executed = static_cast<std::uint8_t>(
+      std::min<std::uint32_t>(255U, target.immediate_dma.channels_executed +
+                                        source.immediate_dma.channels_executed));
+  target.immediate_dma.units_transferred += source.immediate_dma.units_transferred;
+  target.immediate_dma.bus_cycles += source.immediate_dma.bus_cycles;
+  target.immediate_dma.unsupported_request =
+      target.immediate_dma.unsupported_request || source.immediate_dma.unsupported_request;
+}
+
+void merge_dma_results(DmaRunResult& target, const DmaRunResult& source) {
+  target.channels_executed = static_cast<std::uint8_t>(
+      std::min<std::uint32_t>(255U, target.channels_executed + source.channels_executed));
+  target.units_transferred += source.units_transferred;
+  target.bus_cycles += source.bus_cycles;
+  target.unsupported_request = target.unsupported_request || source.unsupported_request;
 }
 
 [[nodiscard]] constexpr bool game_pak_rom_address(std::uint32_t address) {
@@ -1508,6 +1524,11 @@ std::uint64_t CoreScheduler::state_hash_impl(bool legacy_irq_registers) const {
     for (const auto& frame : hle_work_frames_) {
       hasher.add_u64(frame.remaining_cycles);
       hasher.add_u32(frame.owner_irq_depth);
+      if (frame.interrupt_mask) {
+        hasher.add_u32(0x57414954U);
+        hasher.add_u16(*frame.interrupt_mask);
+        hasher.add_bool(frame.restore_irq_disable);
+      }
     }
   }
   return hasher.value();
@@ -1522,9 +1543,17 @@ void CoreScheduler::halt_until_interrupt() {
 }
 
 bool CoreScheduler::wake_from_halt_if_irq_pending() {
-  if (!halted_ || !interrupts_.irq_line_active()) {
+  CoreDeviceTickResult devices{};
+  return wake_from_halt_if_irq_pending(devices);
+}
+
+bool CoreScheduler::wake_from_halt_if_irq_pending(CoreDeviceTickResult& devices) {
+  if (!halted_ || interrupts_.pending_mask() == 0) {
     return false;
   }
+  // Wake takes one bus cycle after IE & IF becomes nonzero. Device clocks
+  // keep running even when IME or the CPU I bit prevents exception entry.
+  merge_device_ticks(devices, advance_devices(1));
   halted_ = false;
   return true;
 }
@@ -1544,7 +1573,10 @@ CoreScanlineObserver CoreScheduler::set_scanline_observer(CoreScanlineObserver o
 }
 
 CoreDeviceTickResult CoreScheduler::advance_devices(std::uint32_t cycles) {
-  if (cycles == 0) {
+  // A zero-length call can drain an immediate request whose startup delay
+  // has already elapsed, without adding a CPU bus cycle.
+  const bool ready_at_entry = dma_.immediate_pending() && dma_.cycles_until_immediate_ready() == 0;
+  if (cycles == 0 && !ready_at_entry) {
     return {0, std::nullopt, 0, {}, {}};
   }
 
@@ -1555,33 +1587,74 @@ CoreDeviceTickResult CoreScheduler::advance_devices(std::uint32_t cycles) {
   std::uint32_t apu_timer_events = 0;
   DirectSoundTimerResult last_direct_sound{};
   DmaRunResult total_dma_result{0, 0, false, 0};
+  DmaRunResult triggered_dma_result{0, 0, false, 0};
+  DmaRunResult immediate_dma_result{0, 0, false, 0};
   std::uint32_t cpu_remaining = cycles;
-  std::uint32_t dma_remaining = 0;
+  constexpr auto no_channel = DmaController::kChannelCount;
+  std::array<std::uint32_t, no_channel> remaining{};
+  std::array<DmaTrigger, no_channel> requests{};
+  std::array<bool, no_channel> completion_irq{};
+  std::uint8_t pending = 0;
+  std::uint8_t cpu_edge_requests = 0;
+  std::size_t owner = no_channel;
   std::uint32_t elapsed = 0;
   std::uint64_t dma_chain_budget = 0;
   std::uint64_t dma_chain_generated = 0;
   bool allow_new_dma = true;
-  const auto accumulate_dma = [&](const DmaRunResult& event_result) {
-    total_dma_result.channels_executed = static_cast<std::uint8_t>(
-        std::min<std::uint32_t>(255U, total_dma_result.channels_executed +
-                                          event_result.channels_executed));
-    total_dma_result.units_transferred += event_result.units_transferred;
-    total_dma_result.bus_cycles += event_result.bus_cycles;
-    total_dma_result.unsupported_request =
-        total_dma_result.unsupported_request || event_result.unsupported_request;
-    dma_remaining += event_result.bus_cycles;
+  bool cpu_edge = true;
+  const auto latch = [&](DmaTrigger trigger) {
+    for (std::size_t channel = 0; channel < no_channel; ++channel) {
+      if (remaining[channel] == 0 && dma_.accepts_request(channel, trigger)) {
+        const auto bit = static_cast<std::uint8_t>(1U << channel);
+        pending |= bit;
+        if (cpu_edge) cpu_edge_requests |= bit;
+        requests[channel] = trigger;
+      }
+    }
   };
+  const auto arbitrate = [&]() {
+    owner = no_channel;
+    for (std::size_t channel = 0; channel < no_channel; ++channel) {
+      if (remaining[channel] != 0) {
+        owner = channel;
+        return;
+      }
+      const auto bit = static_cast<std::uint8_t>(1U << channel);
+      if ((pending & bit) == 0) continue;
+      pending &= static_cast<std::uint8_t>(~bit);
+      const bool root_request = (cpu_edge_requests & bit) != 0;
+      cpu_edge_requests &= static_cast<std::uint8_t>(~bit);
+      const auto trigger = requests[channel];
+      if (!dma_.accepts_request(channel, trigger)) continue;
+      const auto burst = dma_.begin_request(channel, trigger, memory_, &apu_, waitcnt_);
+      merge_dma_results(total_dma_result, burst);
+      merge_dma_results(trigger == DmaTrigger::immediate ? immediate_dma_result : triggered_dma_result, burst);
+      if (root_request) {
+        dma_chain_budget += std::uint64_t(burst.bus_cycles) * kMaxDmaChainExpansion;
+      } else {
+        dma_chain_generated += burst.bus_cycles;
+      }
+      if (burst.bus_cycles != 0) {
+        remaining[channel] = burst.bus_cycles;
+        completion_irq[channel] = burst.channels_executed != 0 && dma_.irq_on_completion(channel);
+        owner = channel;
+        return;
+      }
+    }
+  };
+  if (ready_at_entry) {
+    latch(DmaTrigger::immediate);
+    arbitrate();
+  }
   const auto consume_direct_sound_timer = [&](std::uint8_t timer_index,
                                               std::uint64_t overflow_delta) {
     for (std::uint64_t event = 0; event < overflow_delta; ++event) {
       last_direct_sound = apu_.timer_overflow(timer_index);
       if (allow_new_dma && last_direct_sound.fifo_a.refill_request) {
-        accumulate_dma(dma_.run_sound_fifo(DmaTrigger::fifo_a, memory_, apu_,
-                                           interrupts_, waitcnt_));
+        latch(DmaTrigger::fifo_a);
       }
       if (allow_new_dma && last_direct_sound.fifo_b.refill_request) {
-        accumulate_dma(dma_.run_sound_fifo(DmaTrigger::fifo_b, memory_, apu_,
-                                           interrupts_, waitcnt_));
+        latch(DmaTrigger::fifo_b);
       }
       if (apu_timer_events != std::numeric_limits<std::uint32_t>::max()) {
         ++apu_timer_events;
@@ -1592,17 +1665,33 @@ CoreDeviceTickResult CoreScheduler::advance_devices(std::uint32_t cycles) {
   // Stop at each presentation/PPU edge, including while charging DMA time.
   // Running a bulk PPU tick followed by all its HBlank transfers loses the
   // register values that should be visible to the intervening scanlines.
-  while (cpu_remaining != 0 || dma_remaining != 0) {
-    const bool dma_interval = dma_remaining != 0;
+  while (cpu_remaining != 0 || owner != no_channel) {
+    const bool dma_interval = owner != no_channel;
     const std::uint16_t line_cycle = ppu_.line_cycle();
     const std::uint16_t boundary =
         line_cycle < PpuTiming::kVisibleCycles ? PpuTiming::kVisibleCycles
         : line_cycle < PpuTiming::kHblankFlagCycles ? PpuTiming::kHblankFlagCycles
                                                    : PpuTiming::kCyclesPerLine;
-    const std::uint32_t interval = std::min<std::uint32_t>(
-        dma_interval ? dma_remaining : cpu_remaining, boundary - line_cycle);
+    std::uint32_t interval = std::min<std::uint32_t>(
+        dma_interval ? remaining[owner] : cpu_remaining, boundary - line_cycle);
+    // A FIFO request can change bus ownership at either audio timer edge.
+    // At most one count elapses per CPU cycle, even in cascade mode.
+    if (interval > 1 && apu_.master_enabled() &&
+        (timers_.counter(0) + interval >= 0x10000U ||
+         timers_.counter(1) + interval >= 0x10000U)) {
+      interval = std::min(interval, intr_wait_timer_horizon_cycles(0x0018));
+    }
+    if (!dma_interval && dma_.immediate_pending()) {
+      const std::uint32_t until_dma_start = dma_.cycles_until_immediate_ready();
+      if (until_dma_start != 0) {
+        interval = std::min(interval, until_dma_start);
+      }
+    }
     if (dma_interval) {
-      dma_remaining -= interval;
+      remaining[owner] -= interval;
+      if (remaining[owner] == 0 && completion_irq[owner]) {
+        DmaController::signal_completion(owner, interrupts_);
+      }
     } else {
       cpu_remaining -= interval;
       dma_chain_budget = 0;
@@ -1625,36 +1714,43 @@ CoreDeviceTickResult CoreScheduler::advance_devices(std::uint32_t cycles) {
       scanline_observer_.completed(scanline_observer_.context, ppu_.vcount());
     }
 
+    // OBJ evaluation prepares the next visible line before HBlank writes.
+    if (ppu_.line_cycle() == PpuTiming::kVisibleCycles &&
+        (ppu_.vcount() < PpuTiming::kVisibleLines - 1 ||
+         ppu_.vcount() == PpuTiming::kTotalLines - 1)) {
+      ppu_.latch_oam(memory_.oam());
+    }
+
     const auto timer0_delta = timers_.overflow_count_at(0) - timer0_before;
     const auto timer1_delta = timers_.overflow_count_at(1) - timer1_before;
+    const auto clocks_before_sample = (timer0_delta || timer1_delta) ? interval - 1U : 0U;
+    if (clocks_before_sample) {
+      if (const auto step = apu_.tick(clocks_before_sample)) apu_frame_step = step;
+    }
+    const bool immediate_dma_became_ready =
+        !dma_interval && dma_.immediate_pending() &&
+        dma_.advance_immediate_start_delay(interval);
     // Most instruction intervals cannot trigger DMA. Keep their path free of
     // event-queue accounting while still ticking every device above/below.
-    if (ppu_events.hblank_entries != 0 || ppu_events.vblank_entries != 0 ||
-        timer0_delta != 0 || timer1_delta != 0) {
-      // Bound pathological self-sustaining DMA chains. Transfers already run
-      // retain their charged time; after the guard, only new triggers are held.
-      allow_new_dma = !dma_interval || dma_chain_generated < dma_chain_budget;
-      const std::uint32_t dma_cycles_before = total_dma_result.bus_cycles;
+    const bool owner_finished = dma_interval && remaining[owner] == 0;
+    if (owner_finished || immediate_dma_became_ready || ppu_events.hblank_entries ||
+        ppu_events.vblank_entries || timer0_delta || timer1_delta) {
+      // Each channel has one request latch. Later edges coalesce while it
+      // waits. A higher priority request suspends the current bus owner.
+      cpu_edge = !dma_interval;
+      allow_new_dma = cpu_edge || dma_chain_generated < dma_chain_budget;
       if (allow_new_dma) {
-        for (std::uint16_t event = 0; event < ppu_events.hblank_entries; ++event) {
-          accumulate_dma(dma_.run_trigger(DmaTrigger::hblank, memory_, interrupts_,
-                                          waitcnt_));
-        }
-        for (std::uint16_t event = 0; event < ppu_events.vblank_entries; ++event) {
-          accumulate_dma(dma_.run_trigger(DmaTrigger::vblank, memory_, interrupts_,
-                                          waitcnt_));
-        }
+        if (immediate_dma_became_ready) latch(DmaTrigger::immediate);
+        if (ppu_events.hblank_entries) latch(DmaTrigger::hblank);
+        if (ppu_events.vblank_entries) latch(DmaTrigger::vblank);
       }
       consume_direct_sound_timer(0, timer0_delta);
       consume_direct_sound_timer(1, timer1_delta);
-      const std::uint32_t generated_dma = total_dma_result.bus_cycles - dma_cycles_before;
-      if (!dma_interval) {
-        dma_chain_budget = std::uint64_t(generated_dma) * kMaxDmaChainExpansion;
-      } else {
-        dma_chain_generated += generated_dma;
+      if (pending || owner_finished) {
+        arbitrate();
       }
     }
-    if (const auto step = apu_.tick(interval); step.has_value()) {
+    if (const auto step = apu_.tick(interval - clocks_before_sample); step.has_value()) {
       apu_frame_step = step;
     }
     elapsed += interval;
@@ -1724,15 +1820,23 @@ CoreDeviceTickResult CoreScheduler::advance_devices(std::uint32_t cycles) {
       update_auto_irq_latency(cycles_after_event);
     }
   }
-  return {cycles, apu_frame_step, apu_timer_events, last_direct_sound, total_dma_result};
+  return {cycles, apu_frame_step, apu_timer_events, last_direct_sound,
+          triggered_dma_result, immediate_dma_result};
 }
 
 DmaRunResult CoreScheduler::run_immediate_dma() {
   return dma_.run_immediate(memory_, interrupts_, waitcnt_);
 }
 
+DmaRunResult CoreScheduler::run_ready_immediate_dma() {
+  return dma_.run_ready_immediate(memory_, interrupts_, waitcnt_);
+}
+
 bool CoreScheduler::service_pending_irq(bool from_data_access,
                                         bool from_spaced_timer_io_access) {
+  // A ready IRQ at the Halt instruction must use the same wake transition
+  // as an IRQ that arrives while the CPU is sleeping.
+  if (halted_) return false;
   const bool serviced = interrupts_.service_pending_irq(cpu_);
   if (serviced && bios_hle_enabled()) {
     const std::uint32_t irq_link = cpu_.register_value(Arm7tdmi::kLinkRegister);
@@ -1740,7 +1844,6 @@ bool CoreScheduler::service_pending_irq(bool from_data_access,
       if (!hle_irq_return_lr_.has_value()) {
         hle_irq_return_lr_ = irq_link;
       }
-      (void)memory_.write32(0x03007FF8U, irq_link);
     }
   }
   if (serviced && hle_irq_post_return_latency_armed_) {
@@ -1781,7 +1884,7 @@ bool CoreScheduler::service_pending_irq(bool from_data_access,
 CoreSchedulerStepResult CoreScheduler::step_arm(
     std::uint32_t instruction,
     std::optional<ArmElapsedCycleEstimate> elapsed_override) {
-  if (!hle_work_frames_.empty()) {
+  if (halted_ || !hle_work_frames_.empty()) {
     if (auto work = advance_hle_work()) return *work;
   }
   const std::uint32_t pre_step_pc = cpu_.register_value(Arm7tdmi::kPc);
@@ -1912,7 +2015,8 @@ CoreSchedulerStepResult CoreScheduler::step_arm(
         reset_auto_irq_latency();
         const ArmStepResult irq_step{ExecuteStatus::executed, pre_access_cycles,
                                      cpu_.elapsed_cycles(), false, false};
-        return {irq_step, devices, {}, true, scheduler_cycles_, data_access_trace};
+        return {irq_step, devices, devices.immediate_dma, true, scheduler_cycles_,
+                data_access_trace};
       }
     }
   }
@@ -1929,7 +2033,6 @@ CoreSchedulerStepResult CoreScheduler::step_arm(
     cpu_step.elapsed_cycles += dispstat_transition_stall_cycles;
     cpu_step.total_elapsed_cycles += dispstat_transition_stall_cycles;
   }
-  DmaRunResult dma_result{0, 0, false, 0};
   bool irq_serviced = false;
 
   if (cpu_step.status == ExecuteStatus::skipped_condition &&
@@ -1956,11 +2059,7 @@ CoreSchedulerStepResult CoreScheduler::step_arm(
       const CoreDeviceTickResult remaining_devices = advance_devices(remaining_cycles);
       merge_device_ticks(devices, remaining_devices);
     }
-    dma_result = run_immediate_dma();
-    if (dma_result.bus_cycles != 0) {
-      const CoreDeviceTickResult dma_devices = advance_devices(dma_result.bus_cycles);
-      merge_device_ticks(devices, dma_devices);
-    }
+    if (dma_.immediate_pending()) merge_device_ticks(devices, advance_devices(0));
     const bool sequential_pc = cpu_.register_value(Arm7tdmi::kPc) == pre_step_pc;
     const bool defer_chained_post_return_irq =
         !irq_ready_before_remaining_cycles && !data_access.has_value() &&
@@ -2002,14 +2101,14 @@ CoreSchedulerStepResult CoreScheduler::step_arm(
   if (data_access.has_value() && devices.triggered_dma.channels_executed == 0) {
     memory_.clear_open_bus_latch();
   }
-  return {cpu_step, devices, dma_result, irq_serviced, scheduler_cycles_,
+  return {cpu_step, devices, devices.immediate_dma, irq_serviced, scheduler_cycles_,
           data_access_trace};
 }
 
 CoreSchedulerStepResult CoreScheduler::step_thumb(
     std::uint16_t instruction, bool prefetch_internal_load_overlap,
     std::optional<ArmElapsedCycleEstimate> elapsed_override) {
-  if (!hle_work_frames_.empty()) {
+  if (halted_ || !hle_work_frames_.empty()) {
     if (auto work = advance_hle_work()) return *work;
   }
   const std::uint32_t pre_step_pc = cpu_.register_value(Arm7tdmi::kPc);
@@ -2142,7 +2241,8 @@ CoreSchedulerStepResult CoreScheduler::step_thumb(
         reset_auto_irq_latency();
         const ArmStepResult irq_step{ExecuteStatus::executed, pre_access_cycles,
                                      cpu_.elapsed_cycles(), false, false};
-        return {irq_step, devices, {}, true, scheduler_cycles_, data_access_trace};
+        return {irq_step, devices, devices.immediate_dma, true, scheduler_cycles_,
+                data_access_trace};
       }
     }
   }
@@ -2160,7 +2260,6 @@ CoreSchedulerStepResult CoreScheduler::step_thumb(
     cpu_step.elapsed_cycles += dispstat_transition_stall_cycles;
     cpu_step.total_elapsed_cycles += dispstat_transition_stall_cycles;
   }
-  DmaRunResult dma_result{0, 0, false, 0};
   bool irq_serviced = false;
 
   if (cpu_step.status == ExecuteStatus::skipped_condition &&
@@ -2187,11 +2286,7 @@ CoreSchedulerStepResult CoreScheduler::step_thumb(
       const CoreDeviceTickResult remaining_devices = advance_devices(remaining_cycles);
       merge_device_ticks(devices, remaining_devices);
     }
-    dma_result = run_immediate_dma();
-    if (dma_result.bus_cycles != 0) {
-      const CoreDeviceTickResult dma_devices = advance_devices(dma_result.bus_cycles);
-      merge_device_ticks(devices, dma_devices);
-    }
+    if (dma_.immediate_pending()) merge_device_ticks(devices, advance_devices(0));
     const bool sequential_pc = cpu_.register_value(Arm7tdmi::kPc) == pre_step_pc;
     // ARM/Thumb parity (S2): mirror the ARM step path's chained
     // post-return IRQ deferral so Thumb does not service an armed chained
@@ -2236,7 +2331,7 @@ CoreSchedulerStepResult CoreScheduler::step_thumb(
   if (data_access.has_value() && devices.triggered_dma.channels_executed == 0) {
     memory_.clear_open_bus_latch();
   }
-  return {cpu_step, devices, dma_result, irq_serviced, scheduler_cycles_,
+  return {cpu_step, devices, devices.immediate_dma, irq_serviced, scheduler_cycles_,
           data_access_trace};
 }
 
@@ -2246,7 +2341,8 @@ std::uint32_t CoreScheduler::apply_fetch_timing(std::uint32_t fetch_address,
                                                 bool& sequential,
                                                 bool& prefetch_enabled,
                                                 bool& prefetch_hit,
-                                                bool& boundary_forced_nonsequential) {
+                                                bool& boundary_forced_nonsequential,
+                                                DmaRunResult* immediate_dma) {
   timing_applied = false;
   sequential = false;
   prefetch_enabled = false;
@@ -2278,7 +2374,10 @@ std::uint32_t CoreScheduler::apply_fetch_timing(std::uint32_t fetch_address,
         timing.nonsequential > 0 ? timing.nonsequential - 1U : 0U;
     timing_applied = cycles != 0;
     if (timing_applied) {
-      [[maybe_unused]] const CoreDeviceTickResult devices = advance_devices(cycles);
+      const CoreDeviceTickResult devices = advance_devices(cycles);
+      if (immediate_dma != nullptr) {
+        merge_dma_results(*immediate_dma, devices.immediate_dma);
+      }
     }
     return cycles;
   }
@@ -2340,7 +2439,10 @@ std::uint32_t CoreScheduler::apply_fetch_timing(std::uint32_t fetch_address,
   }
   timing_applied = cycles != 0;
   if (timing_applied) {
-    [[maybe_unused]] const CoreDeviceTickResult devices = advance_devices(cycles);
+    const CoreDeviceTickResult devices = advance_devices(cycles);
+    if (immediate_dma != nullptr) {
+      merge_dma_results(*immediate_dma, devices.immediate_dma);
+    }
   }
 
   last_fetch_address_ = fetch_address;
@@ -2467,9 +2569,21 @@ void CoreScheduler::queue_hle_work(std::uint64_t cycles) {
   if (cycles != 0) hle_work_frames_.push_back({cycles, hle_irq_depth()});
 }
 
+void CoreScheduler::finish_interrupt_wait_after_irq() {
+  if (hle_work_frames_.empty()) return;
+  auto& frame = hle_work_frames_.back();
+  if (!frame.interrupt_mask || frame.owner_irq_depth != hle_irq_depth()) return;
+  const auto flags = memory_.read16(BiosHleConstants::kInterruptCheckFlags).value();
+  if ((flags & *frame.interrupt_mask) == 0) return;
+  (void)memory_.write16(BiosHleConstants::kInterruptCheckFlags, flags & ~*frame.interrupt_mask);
+  if (frame.restore_irq_disable) (void)cpu_.set_cpsr(cpu_.cpsr() | 0x80U);
+  frame.interrupt_mask.reset();
+  frame.restore_irq_disable = false;
+}
+
 std::optional<CoreSchedulerStepResult> CoreScheduler::advance_hle_work() {
-  if (hle_work_frames_.empty() ||
-      hle_work_frames_.back().owner_irq_depth != hle_irq_depth()) {
+  if (!halted_ && (hle_work_frames_.empty() ||
+      hle_work_frames_.back().owner_irq_depth != hle_irq_depth())) {
     return std::nullopt;
   }
   const auto pc = cpu_.register_value(Arm7tdmi::kPc);
@@ -2484,16 +2598,29 @@ std::optional<CoreSchedulerStepResult> CoreScheduler::advance_hle_work() {
   suppress_next_thumb_prefetch_execute_bubble_ = false;
   CoreDeviceTickResult devices{};
   const auto frame_before_dma = scheduler_cycles_ / PpuTiming::kCyclesPerFrame;
-  const auto dma = run_immediate_dma();
-  if (dma.bus_cycles != 0) devices = advance_devices(dma.bus_cycles);
+  if (dma_.immediate_pending()) devices = advance_devices(0);
   const auto result = [&](std::uint32_t cycles, bool irq_serviced) {
     return CoreSchedulerStepResult{
         {ExecuteStatus::executed, cycles, cpu_.elapsed_cycles(), false, false},
-        devices, dma, irq_serviced, scheduler_cycles_, std::nullopt};
+        devices, devices.immediate_dma, irq_serviced, scheduler_cycles_, std::nullopt};
   };
   // Return control to the host at a frame boundary reached during DMA.
   if (scheduler_cycles_ / PpuTiming::kCyclesPerFrame != frame_before_dma) {
     return result(0, false);
+  }
+  if (halted_) {
+    std::uint32_t idle = 0;
+    while (!wake_from_halt_if_irq_pending(devices)) {
+      const auto remaining = PpuTiming::kCyclesPerFrame - scheduler_cycles_ % PpuTiming::kCyclesPerFrame;
+      const auto cycles = std::min(intr_wait_batch_cycles(interrupts_.interrupt_enable()),
+                                   static_cast<std::uint32_t>(remaining));
+      merge_device_ticks(devices, advance_devices(cycles));
+      idle += cycles;
+      if (scheduler_cycles_ / PpuTiming::kCyclesPerFrame != frame_before_dma) return result(idle, false);
+    }
+    const bool irq = service_pending_irq();
+    if (irq) reset_auto_irq_latency();
+    return result(idle + 1, irq);
   }
   if (interrupts_.irq_line_active() && !cpu_.irq_disabled()) {
     update_auto_irq_latency(0);
@@ -2501,6 +2628,29 @@ std::optional<CoreSchedulerStepResult> CoreScheduler::advance_hle_work() {
       reset_auto_irq_latency();
       return result(0, true);
     }
+  }
+
+  if (hle_work_frames_.back().interrupt_mask) {
+    // Only the guest IRQ handler can acknowledge a BIOS wait. Yield on an
+    // interrupt or host frame, even if the cartridge never enables its source.
+    if (service_pending_irq()) {
+      reset_auto_irq_latency();
+      return result(0, true);
+    }
+    std::uint32_t idle_cycles = 0;
+    do {
+      auto cycles = std::min(intr_wait_batch_cycles(interrupts_.interrupt_enable()),
+          static_cast<std::uint32_t>(PpuTiming::kCyclesPerFrame -
+                                     scheduler_cycles_ % PpuTiming::kCyclesPerFrame));
+      merge_device_ticks(devices, advance_devices(cycles));
+      idle_cycles += cycles;
+      // The CPU was halted. No in-flight instruction delays IRQ acceptance.
+      if (service_pending_irq()) {
+        reset_auto_irq_latency();
+        return result(idle_cycles, true);
+      }
+    } while (scheduler_cycles_ / PpuTiming::kCyclesPerFrame == frame_before_dma);
+    return result(idle_cycles, false);
   }
 
   const auto frame_remaining = static_cast<std::uint32_t>(
@@ -2609,7 +2759,6 @@ std::optional<CoreSchedulerStepResult> CoreScheduler::dispatch_hle_irq_vector(
       timers_.prescaler_divisor(0) > 1U;
   if (irq_link != BiosHleConstants::kIrqReturnSentinelPc) {
     hle_irq_return_lr_ = irq_link;
-    if (!nested) (void)memory_.write32(0x03007FF8U, irq_link);
   }
   std::array<std::uint32_t, 13> saved_registers{};
   for (std::uint8_t reg = 0; reg < saved_registers.size(); ++reg) {
@@ -2633,13 +2782,7 @@ std::optional<CoreSchedulerStepResult> CoreScheduler::dispatch_hle_irq_return(
   }
 
   if (!hle_irq_return_lr_.has_value()) {
-    const std::optional<std::uint32_t> fallback_lr = memory_.read32(0x03007FF8U);
-    if (fallback_lr.has_value() && fallback_lr.value() != 0U &&
-        fallback_lr.value() != BiosHleConstants::kIrqReturnSentinelPc) {
-      hle_irq_return_lr_ = fallback_lr.value();
-    } else {
-      return std::nullopt;
-    }
+    return std::nullopt;
   }
 
   const std::uint32_t saved_return_lr = hle_irq_return_lr_.value();
@@ -2675,6 +2818,7 @@ std::optional<CoreSchedulerStepResult> CoreScheduler::dispatch_hle_irq_return(
     hle_irq_long_timer_chained_return_pending_ = frame.long_timer_return_pending;
     hle_irq_slow_timer0_return_pending_ = frame.slow_timer0_return_pending;
   }
+  finish_interrupt_wait_after_irq();
   const ArmStepResult cpu_step{status, return_cycles, cpu_.elapsed_cycles(), false,
                                false};
   const CoreDeviceTickResult devices =
@@ -2747,42 +2891,35 @@ ArmStepResult CoreScheduler::execute_hle_swi(BiosSwiCall call,
       memory_.register_ram_reset(cpu_.register_value(0));
       return executed(200);
     }
-    case 0x02: {
-      // Deterministic core path: diagnostics go through the injectable sink
-      // (set_debug_trace_sink) instead of environment-variable gating.
-      if (debug_trace_sink_ != nullptr) {
-        const std::string trace = "HALT entry line=" + std::to_string(ppu_.vcount()) +
-                                  " cycle=" + std::to_string(ppu_.line_cycle()) +
-                                  " before_event=" +
-                                  (ppu_.line_cycle() < PpuTiming::kVisibleCycles ? "1"
-                                                                                 : "0");
+    case 0x02:
+      if (debug_trace_sink_) {
+        const auto trace = "HALT entry line=" + std::to_string(ppu_.vcount()) +
+                           " cycle=" + std::to_string(ppu_.line_cycle());
         debug_trace_sink_(trace.c_str());
       }
-      if (!wait_for_interrupt_mask(interrupts_.interrupt_enable(), false)) {
-        return unsupported();
+      halt_until_interrupt();
+      return executed(1);
+    case 0x04:
+    case 0x05: {
+      const bool vblank = call.service == 0x05;
+      if (vblank) {
+        cpu_.set_register(0, 1);
+        cpu_.set_register(1, 1);
       }
-      const std::uint16_t hblank_irq =
-          static_cast<std::uint16_t>(1U << static_cast<std::uint8_t>(InterruptSource::hblank));
-      if ((interrupts_.pending_mask() & hblank_irq) == 0) {
-        return executed(1);
-      }
-      // Uniform wake-return latency: the previous 82/83 split keyed off a
-      // within-line boundary that flips across consecutive halts (confirmed
-      // via GBA_DEBUG_HALT trace: entries at cycle 544 -> 82, 1116 -> 83),
-      // injecting cadence jitter into misc-edge "H-blank bit start".
-      return executed(BiosHleConstants::kHblankHaltReturnCycles);
-    }
-    case 0x04: {
+      const auto mask = static_cast<std::uint16_t>(cpu_.register_value(1));
+      const auto flags = memory_.read16(BiosHleConstants::kInterruptCheckFlags).value();
       const bool discard = cpu_.register_value(0) != 0;
-      const std::uint16_t mask = static_cast<std::uint16_t>(cpu_.register_value(1));
-      return wait_for_interrupt_mask(mask, discard)
-                 ? executed(BiosHleConstants::kIntrWaitReturnCycles)
-                 : unsupported();
+      const auto return_cycles = vblank ? BiosHleConstants::kVBlankIntrWaitReturnCycles
+                                        : BiosHleConstants::kIntrWaitReturnCycles;
+      interrupts_.set_master_enabled(true);
+      if (flags & mask) {
+        (void)memory_.write16(BiosHleConstants::kInterruptCheckFlags, flags & ~mask);
+        if (!discard) return executed(return_cycles);
+      }
+      hle_work_frames_.push_back({return_cycles, hle_irq_depth(), mask, cpu_.irq_disabled()});
+      (void)cpu_.set_cpsr(cpu_.cpsr() & ~0x80U);
+      return executed();
     }
-    case 0x05:
-      return wait_for_interrupt_mask(0x0001U, true)
-                 ? executed(BiosHleConstants::kVBlankIntrWaitReturnCycles)
-                 : unsupported();
     case 0x06:
     case 0x07: {
       const std::int32_t numerator =
@@ -2873,7 +3010,8 @@ ArmStepResult CoreScheduler::execute_hle_swi(BiosSwiCall call,
   }
 }
 
-std::uint32_t CoreScheduler::intr_wait_ppu_horizon_cycles(std::uint16_t mask) const {
+std::uint32_t CoreScheduler::intr_wait_ppu_horizon_cycles(std::uint16_t mask,
+                                                         std::uint16_t dma_edges) const {
   constexpr std::uint16_t kVblankBit =
       static_cast<std::uint16_t>(1U << static_cast<std::uint8_t>(InterruptSource::vblank));
   constexpr std::uint16_t kHblankBit =
@@ -2884,7 +3022,7 @@ std::uint32_t CoreScheduler::intr_wait_ppu_horizon_cycles(std::uint16_t mask) co
   std::uint32_t horizon = kIntrWaitCoarseBatchCycles;
   // PPU IRQ requests are gated on DISPSTAT enable bits, so a source that is
   // not enabled cannot newly assert mid-wait and imposes no bound.
-  if ((mask & kHblankBit) != 0 && ppu_.hblank_irq_enabled()) {
+  if (((mask & kHblankBit) && ppu_.hblank_irq_enabled()) || (dma_edges & kHblankBit)) {
     const std::uint32_t line_cycle = ppu_.line_cycle();
     const std::uint32_t distance =
         line_cycle < PpuTiming::kHblankFlagCycles
@@ -2892,7 +3030,7 @@ std::uint32_t CoreScheduler::intr_wait_ppu_horizon_cycles(std::uint16_t mask) co
             : PpuTiming::kCyclesPerLine - line_cycle + PpuTiming::kHblankFlagCycles;
     horizon = std::min(horizon, distance);
   }
-  if ((mask & kVblankBit) != 0 && ppu_.vblank_irq_enabled()) {
+  if (((mask & kVblankBit) && ppu_.vblank_irq_enabled()) || (dma_edges & kVblankBit)) {
     const std::uint32_t vblank_edge =
         static_cast<std::uint32_t>(PpuTiming::kVisibleLines) * PpuTiming::kCyclesPerLine;
     const std::uint32_t frame_position = ppu_.frame_cycle() % PpuTiming::kCyclesPerFrame;
@@ -2923,40 +3061,23 @@ std::uint32_t CoreScheduler::intr_wait_timer_horizon_cycles(std::uint16_t mask) 
   // A watched timer flag (direct or cascade-fed) can only assert after an
   // overflow of some enabled free-running timer at or below it in the cascade
   // chain, so the earliest such root overflow bounds every watched source.
-  bool has_root[Timers::kTimerCount] = {};
-  std::uint32_t earliest_root = kIntrWaitCoarseBatchCycles;
+  std::uint32_t earliest = kIntrWaitCoarseBatchCycles;
+  std::uint32_t root_distance = kIntrWaitCoarseBatchCycles;
   for (std::uint8_t timer = 0; timer < Timers::kTimerCount; ++timer) {
-    if (!timers_.enabled(timer) || timers_.count_up(timer)) {
-      continue;
+    if (!timers_.enabled(timer)) {
+      root_distance = kIntrWaitCoarseBatchCycles;
+    } else if (!timers_.count_up(timer)) {
+      const auto first_tick = timers_.cycles_until_next_prescaler_tick(timer);
+      const auto remaining = 0xFFFFU - static_cast<std::uint32_t>(timers_.counter(timer));
+      const std::uint64_t distance = first_tick +
+          static_cast<std::uint64_t>(remaining) * timers_.prescaler_divisor(timer);
+      root_distance = static_cast<std::uint32_t>(
+          std::clamp<std::uint64_t>(distance, 1, kIntrWaitCoarseBatchCycles));
     }
-    has_root[timer] = true;
-    const std::uint32_t cycles_until_tick =
-        timers_.cycles_until_next_prescaler_tick(timer);
-    const std::uint32_t ticks_to_overflow =
-        0x10000U - static_cast<std::uint32_t>(timers_.counter(timer));
-    const std::uint64_t distance =
-        static_cast<std::uint64_t>(cycles_until_tick) +
-        static_cast<std::uint64_t>(ticks_to_overflow - 1U) *
-            timers_.prescaler_divisor(timer);
-    earliest_root = std::min<std::uint32_t>(
-        earliest_root,
-        static_cast<std::uint32_t>(std::min<std::uint64_t>(
-            distance, std::numeric_limits<std::uint32_t>::max())));
+    const auto bit = 1U << (static_cast<unsigned>(InterruptSource::timer0) + timer);
+    if ((mask & bit) != 0) earliest = std::min(earliest, root_distance);
   }
-  for (std::uint8_t timer = 0; timer < Timers::kTimerCount; ++timer) {
-    const std::uint16_t timer_bit = static_cast<std::uint16_t>(
-        1U << (static_cast<std::uint8_t>(InterruptSource::timer0) + timer));
-    if ((mask & timer_bit) == 0) {
-      continue;
-    }
-    for (std::uint8_t root = 0; root <= timer; ++root) {
-      if (has_root[root]) {
-        return std::min(kIntrWaitCoarseBatchCycles,
-                        std::max(earliest_root, 1U));
-      }
-    }
-  }
-  return kIntrWaitCoarseBatchCycles;
+  return earliest;
 }
 
 std::uint32_t CoreScheduler::intr_wait_serial_horizon_cycles(
@@ -2973,42 +3094,26 @@ std::uint32_t CoreScheduler::intr_wait_serial_horizon_cycles(
 }
 
 std::uint32_t CoreScheduler::intr_wait_batch_cycles(std::uint16_t mask) const {
-  return std::clamp(std::min({intr_wait_ppu_horizon_cycles(mask),
-                              intr_wait_timer_horizon_cycles(mask),
-                              intr_wait_serial_horizon_cycles(mask)}),
-                    1U, kIntrWaitCoarseBatchCycles);
-}
-
-bool CoreScheduler::wait_for_interrupt_mask(std::uint16_t mask, bool discard_old_flags) {
-  if (mask == 0) {
-    return false;
-  }
-  if (discard_old_flags) {
-    interrupts_.write_interrupt_flags(mask);
-  }
-  // S4: batch device advancement into deterministic chunks instead of a
-  // 1-cycle busy loop. intr_wait_batch_cycles never lets a chunk cross the
-  // next wake edge, so the cycle at which the wait returns is identical to
-  // the legacy per-cycle polling loop.
-  for (std::uint32_t cycles = 0; cycles < kMaxBiosWaitCycles;) {
-    if ((interrupts_.interrupt_flags() & mask) != 0) {
-      if (interrupts_.irq_line_active() && !cpu_.irq_disabled()) {
-        auto_irq_line_high_ = true;
-        auto_irq_latency_cycles_ = 0;
-      }
-      return true;
+  std::uint16_t dma_edges = 0;
+  std::uint16_t timer_mask = mask;
+  std::uint32_t immediate = kIntrWaitCoarseBatchCycles;
+  // Even a transfer with DMA IRQ disabled can hold the bus over a watched
+  // timer or serial interrupt. Stop the idle interval at its start so the
+  // CPU can check IE & IF immediately after bus ownership returns. DMA
+  // can itself write IE, including when every source was initially masked.
+  for (std::size_t channel = 0; channel < DmaController::kChannelCount; ++channel) {
+    if (!dma_.enabled(channel)) continue;
+    switch (dma_.start_timing(channel)) {
+      case DmaStartTiming::hblank: dma_edges |= 0x0002; break;
+      case DmaStartTiming::vblank: dma_edges |= 0x0001; break;
+      case DmaStartTiming::immediate: immediate = dma_.cycles_until_immediate_ready(); break;
+      case DmaStartTiming::special: timer_mask |= 0x0018; break;  // FIFO A/B timers.
     }
-    const std::uint32_t remaining = kMaxBiosWaitCycles - cycles;
-    const std::uint32_t batch = std::min(intr_wait_batch_cycles(mask), remaining);
-    [[maybe_unused]] const CoreDeviceTickResult devices = advance_devices(batch);
-    cycles += batch;
   }
-  const bool matched = (interrupts_.interrupt_flags() & mask) != 0;
-  if (matched && interrupts_.irq_line_active() && !cpu_.irq_disabled()) {
-    auto_irq_line_high_ = true;
-    auto_irq_latency_cycles_ = 0;
-  }
-  return matched;
+  return std::clamp(std::min({intr_wait_ppu_horizon_cycles(mask, dma_edges),
+                              intr_wait_timer_horizon_cycles(timer_mask),
+                              intr_wait_serial_horizon_cycles(mask), immediate}),
+                    1U, kIntrWaitCoarseBatchCycles);
 }
 
 std::optional<std::uint32_t> CoreScheduler::hle_cpu_set(bool fast) {
@@ -3155,7 +3260,7 @@ CoreSchedulerStepResult CoreScheduler::step_simple_arm_fast_path(
 }
 
 CoreSchedulerFetchStepResult CoreScheduler::step_arm_from_pc() {
-  if (!hle_work_frames_.empty()) {
+  if (halted_ || !hle_work_frames_.empty()) {
     if (auto work = step_hle_work_from_pc()) return *work;
   }
   const std::uint32_t fetch_address = cpu_.register_value(Arm7tdmi::kPc);
@@ -3191,6 +3296,8 @@ CoreSchedulerFetchStepResult CoreScheduler::step_arm_from_pc() {
             true, false, false, false, false, false, 0, false};
   }
 
+  DmaRunResult fetch_immediate_dma{0, 0, false, 0};
+
   if (waitcnt_ == nullptr &&
       arm_immediate_data_processing_without_pc_write(instruction.value()) &&
       !immediate_dma_pending(dma_) &&
@@ -3205,6 +3312,8 @@ CoreSchedulerFetchStepResult CoreScheduler::step_arm_from_pc() {
     if (should_advance_pc) {
       cpu_.set_register(Arm7tdmi::kPc, fetch_address + 4U);
     }
+    merge_dma_results(step.devices.immediate_dma, fetch_immediate_dma);
+    step.immediate_dma = step.devices.immediate_dma;
     return {CoreInstructionSet::arm, 4, fetch_address, instruction, step, 0,
             false, should_advance_pc, false, false, false, false, 0, false};
   }
@@ -3216,7 +3325,7 @@ CoreSchedulerFetchStepResult CoreScheduler::step_arm_from_pc() {
   bool boundary_forced_nonsequential = false;
   const std::uint32_t fetch_cycles = apply_fetch_timing(
       fetch_address, 4, fetch_timing_applied, fetch_sequential, prefetch_enabled,
-      prefetch_hit, boundary_forced_nonsequential);
+      prefetch_hit, boundary_forced_nonsequential, &fetch_immediate_dma);
   const bool simple_immediate_data_processing =
       arm_immediate_data_processing_without_pc_write(instruction.value());
   const std::optional<ArmElapsedCycleEstimate> elapsed_override =
@@ -3249,6 +3358,8 @@ CoreSchedulerFetchStepResult CoreScheduler::step_arm_from_pc() {
     } else {
       reset_fetch_timing_sequence();
     }
+    merge_dma_results(step.devices.immediate_dma, fetch_immediate_dma);
+    step.immediate_dma = step.devices.immediate_dma;
 
     return {CoreInstructionSet::arm, 4, fetch_address, instruction, step,
             fetch_cycles, false, should_advance_pc, fetch_timing_applied,
@@ -3323,6 +3434,8 @@ CoreSchedulerFetchStepResult CoreScheduler::step_arm_from_pc() {
       prefetch_buffer_halfwords_ = 1;
     }
   }
+  merge_dma_results(step.devices.immediate_dma, fetch_immediate_dma);
+  step.immediate_dma = step.devices.immediate_dma;
 
   return {CoreInstructionSet::arm, 4, fetch_address, instruction, step, fetch_cycles,
           false, should_advance_pc, fetch_timing_applied, fetch_sequential,
@@ -3331,7 +3444,7 @@ CoreSchedulerFetchStepResult CoreScheduler::step_arm_from_pc() {
 }
 
 CoreSchedulerFetchStepResult CoreScheduler::step_from_pc() {
-  if (!hle_work_frames_.empty()) {
+  if (halted_ || !hle_work_frames_.empty()) {
     if (auto work = step_hle_work_from_pc()) return *work;
   }
   recover_thumb_state_from_rom_misfetch(cpu_, memory_, thumb_misfetch_recovery_count_);
@@ -3417,6 +3530,7 @@ CoreSchedulerFetchStepResult CoreScheduler::step_from_pc() {
             0, false, should_advance_pc, false, false, false, false, 0, false};
   }
 
+  DmaRunResult fetch_immediate_dma{0, 0, false, 0};
   bool fetch_timing_applied = false;
   bool fetch_sequential = false;
   bool prefetch_enabled = false;
@@ -3428,7 +3542,7 @@ CoreSchedulerFetchStepResult CoreScheduler::step_from_pc() {
   if (has_waitcnt) {
     fetch_cycles = apply_fetch_timing(
         fetch_address, 2, fetch_timing_applied, fetch_sequential, prefetch_enabled,
-        prefetch_hit, boundary_forced_nonsequential);
+        prefetch_hit, boundary_forced_nonsequential, &fetch_immediate_dma);
     prefetch_internal_load_overlap =
         should_overlap_thumb_internal_data_load(fetch_address, waitcnt_, cpu_,
                                                 instruction.value(), fetch_cycles);
@@ -3627,6 +3741,8 @@ CoreSchedulerFetchStepResult CoreScheduler::step_from_pc() {
     previous_thumb_internal_load_ =
         data_region == Region::ewram || data_region == Region::iwram;
   }
+  merge_dma_results(step.devices.immediate_dma, fetch_immediate_dma);
+  step.immediate_dma = step.devices.immediate_dma;
 
   return {CoreInstructionSet::thumb, 2, fetch_address, instruction.value(), step,
           fetch_cycles, false, should_advance_pc, fetch_timing_applied,

@@ -155,7 +155,9 @@ Controls:
   Esc                   Quit
 
 Saves live beside the ROM as <rom>.sav (cartridge saves) and <rom>.state1
-(save states). Everything is portable: no installer, no registry, no network.
+(save states). Use --save-directory DIR to use ROM-and-backup-type slots,
+and --import-save PATH to bring a raw save into an unused slot. Everything
+is portable: no installer, no registry, no network.
 
 This package contains the emulator, its runtime DLLs, and license/attribution
 files only. It ships no ROMs, no BIOS images, and no game assets. Supply your
