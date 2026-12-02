@@ -245,6 +245,19 @@ void test_exclusive_creation(const fs::path& dir) {
          "the complete winning payload remains in the save");
 }
 
+void test_cartridge_write_lock(const fs::path& dir) {
+  using gba::desktop::persistence::CartridgeWriteLock;
+  const auto path = dir / "cartridge.sav.lock";
+  {
+    CartridgeWriteLock owner(path);
+    expect(owner.held(), "first writer holds the slot lock");
+    CartridgeWriteLock competing(path);
+    expect(!competing.held(), "another writer cannot enter the same transaction");
+  }
+  CartridgeWriteLock reopened(path);
+  expect(reopened.held(), "the slot can be acquired while its sidecar still exists");
+}
+
 void test_async_save(const fs::path& dir) {
   using gba::desktop::AsyncSaveWriter;
   AsyncSaveWriter writer;
@@ -305,6 +318,7 @@ int main() {
   test_utf8_paths(dir);
   test_save_paths(dir);
   test_exclusive_creation(dir);
+  test_cartridge_write_lock(dir);
   test_async_save(dir);
 
   std::error_code ec;

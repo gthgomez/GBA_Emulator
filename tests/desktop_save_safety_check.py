@@ -1,6 +1,7 @@
 """Exercise desktop save failures and restart recovery using generated ROMs."""
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import os
 from pathlib import Path
@@ -13,6 +14,18 @@ import time
 def run(host, *args):
     return subprocess.run([host, *map(str, args)], capture_output=True,
                           text=True, timeout=30)
+
+
+@contextmanager
+def running_host(log, host, *args):
+    with log.open("w") as stderr:
+        process = subprocess.Popen([host, *map(str, args)], stderr=stderr)
+        try:
+            yield process
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=10)
 
 
 def require(condition, details):
@@ -79,21 +92,14 @@ def competing_first_write(host, root, rom):
     raw.write_bytes(legacy)
     target = saves / f"{hashlib.sha256(rom.read_bytes()).hexdigest()}.sram32k.sav"
     log = root / "competing.log"
-    with log.open("w") as stderr, subprocess.Popen(
-            [host, "--rom", rom, "--save-directory", saves, "--quit-after", "240"],
-            stderr=stderr) as process:
-        try:
-            wait_for_log(process, log, "legacy raw save at")
-            imported = run(host, "--rom", rom, "--save-directory", saves, "--import-save", raw,
-                           "--quit-after", 2)
-            require(imported.returncode == 0 and "imported and verified cartridge save" in imported.stderr,
-                    imported.stderr)
-            require(process.wait(timeout=10) == 3 and "another session changed the save" in log.read_text(),
-                    "the concurrent first writer did not report the now occupied slot")
-        finally:
-            if process.poll() is None:
-                process.kill()
-                process.wait(timeout=10)
+    with running_host(log, host, "--rom", rom, "--save-directory", saves, "--quit-after", 240) as process:
+        wait_for_log(process, log, "legacy raw save at")
+        imported = run(host, "--rom", rom, "--save-directory", saves, "--import-save", raw,
+                       "--quit-after", 2)
+        require(imported.returncode == 0 and "imported and verified cartridge save" in imported.stderr,
+                imported.stderr)
+        require(process.wait(timeout=10) == 3 and "another session changed the save" in log.read_text(),
+                "the concurrent first writer did not report the now occupied slot")
     require(target.read_bytes() == b"\x6B" + legacy[1:] and raw.read_bytes() == legacy,
             "the concurrent first writer replaced the imported save")
 
@@ -121,21 +127,14 @@ def competing_existing_save(host, root, rom):
     target = saves / f"{hashlib.sha256(rom.read_bytes()).hexdigest()}.sram32k.sav"
     initial = target.read_bytes()
     log = root / "competing-existing.log"
-    with log.open("w") as stderr, subprocess.Popen(
-            [host, "--rom", rom, "--save-directory", saves, "--quit-after", "240"],
-            stderr=stderr) as process:
-        try:
-            wait_for_log(process, log, "loaded cartridge save")
-            updated = run(host, "--rom", rom, "--save-directory", saves, "--reset-after", 3,
-                          "--quit-after", 6)
-            require(updated.returncode == 0 and target.read_bytes() == b"\x02" + initial[1:],
-                    updated.stderr)
-            require(process.wait(timeout=10) == 3 and "another session changed the save" in log.read_text(),
-                    "the stale writer did not report concurrent cartridge progress")
-        finally:
-            if process.poll() is None:
-                process.kill()
-                process.wait(timeout=10)
+    with running_host(log, host, "--rom", rom, "--save-directory", saves, "--quit-after", 240) as process:
+        wait_for_log(process, log, "loaded cartridge save")
+        updated = run(host, "--rom", rom, "--save-directory", saves, "--reset-after", 3,
+                      "--quit-after", 6)
+        require(updated.returncode == 0 and target.read_bytes() == b"\x02" + initial[1:],
+                updated.stderr)
+        require(process.wait(timeout=10) == 3 and "another session changed the save" in log.read_text(),
+                "the stale writer did not report concurrent cartridge progress")
     require(target.read_bytes() == b"\x02" + initial[1:], "the stale writer erased newer progress")
 
 
@@ -201,9 +200,7 @@ def main():
         active_save = root / "active.gba.sav"
         active_save.write_bytes(save.read_bytes())
         log = root / "replaced-rom.log"
-        with log.open("w") as stderr, subprocess.Popen(
-                [host, "--rom", active, "--reset-after", "120", "--quit-after", "125"],
-                stderr=stderr) as process:
+        with running_host(log, host, "--rom", active, "--reset-after", 120, "--quit-after", 125) as process:
             wait_for_log(process, log, "loaded cartridge save")
             replacement.replace(active)
             require(process.wait(timeout=10) == 0, log.read_text())
@@ -215,9 +212,7 @@ def main():
         idle_save = root / "active.gba.sav"
         moved_save = root / "moved.sav"
         log = root / "moved-save.log"
-        with log.open("w") as stderr, subprocess.Popen(
-                [host, "--rom", active, "--save-type", "sram32k", "--quit-after", "75"],
-                stderr=stderr) as process:
+        with running_host(log, host, "--rom", active, "--save-type", "sram32k", "--quit-after", 75) as process:
             wait_for_log(process, log, "loaded cartridge save")
             idle_save.replace(moved_save)
             require(process.wait(timeout=10) == 0, log.read_text())
@@ -230,9 +225,7 @@ def main():
         blocked_save.mkdir()
         moved_blocker = root / "moved-save-directory"
         log = root / "retry.log"
-        with log.open("w") as stderr, subprocess.Popen(
-                [host, "--rom", blocked_rom, "--quit-after", "75"],
-                stderr=stderr) as process:
+        with running_host(log, host, "--rom", blocked_rom, "--quit-after", 75) as process:
             wait_for_log(process, log, "cartridge save writes are DISABLED")
             blocked_save.rename(moved_blocker)
             require(process.wait(timeout=10) == 0, log.read_text())

@@ -111,9 +111,19 @@ inline bool recover_file_orphan(const std::filesystem::path& target,
   if (ec || !fs::is_regular_file(backup_status)) {
     return false;
   }
-  if (!publish_file_if_absent(backup, target, ec)) return false;
+  if (!publish_file_if_absent(backup, target, ec)) {
+    std::error_code target_error;
+    if (!fs::is_regular_file(fs::symlink_status(target, target_error)) || target_error) {
+      return false;
+    }
+    // A concurrent startup may already have recovered this slot.
+    ec.clear();
+    return true;
+  }
+#ifndef _WIN32
   std::error_code ignored;
   fs::remove(backup, ignored);
+#endif
   return true;
 }
 
