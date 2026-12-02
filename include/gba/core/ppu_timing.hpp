@@ -35,12 +35,18 @@ class PpuTiming {
   static constexpr std::uint32_t kCyclesPerFrame =
       static_cast<std::uint32_t>(kCyclesPerLine) * kTotalLines;
 
+  using AffineOrigins = std::array<std::uint32_t, 4>;  // BG2X, BG2Y, BG3X, BG3Y.
+
   struct State {
     std::uint16_t line = 0;
     std::uint16_t line_cycle = 0;
     std::uint16_t dispstat_control = 0;
     std::array<std::uint16_t, 0x2BU> lcd_control{};
     std::uint8_t vertical_window_mask = 0;
+    std::array<std::uint8_t, 3> layer_enables{};
+    std::optional<MemoryBus::Oam> evaluated_oam;
+    AffineOrigins affine_origins{};
+    std::uint8_t mosaic_row = 0;
   };
 
   PpuTiming();
@@ -53,11 +59,16 @@ class PpuTiming {
   [[nodiscard]] bool write_lcd_control(std::uint32_t address, std::uint16_t value);
   [[nodiscard]] PpuRenderControl render_control() const;
   [[nodiscard]] PpuRenderControl scanline_render_control() const;
+  [[nodiscard]] const MemoryBus::Oam* evaluated_oam() const {
+    return evaluated_oam_ ? &*evaluated_oam_ : nullptr;
+  }
+  void latch_oam(const MemoryBus::Oam& oam) { evaluated_oam_ = oam; }
   PpuTickEvents tick(std::uint32_t cycles, InterruptController& interrupts);
 
   [[nodiscard]] State save_state() const;
   [[nodiscard]] bool load_state(const State& state);
   void restore_legacy_vertical_windows();
+  void restore_legacy_display_history();
 
   [[nodiscard]] std::uint16_t dispstat() const;
   [[nodiscard]] std::uint16_t vcount() const;
@@ -79,7 +90,14 @@ class PpuTiming {
   std::uint16_t dispstat_control_;
   std::array<std::uint16_t, 0x2BU> lcd_control_;
   std::uint8_t vertical_window_mask_;
+  std::array<std::uint8_t, 3> layer_enables_{};
+  std::optional<MemoryBus::Oam> evaluated_oam_;
 
+  AffineOrigins affine_origins_{};
+  std::uint8_t mosaic_row_ = 0;
+
+  [[nodiscard]] std::uint32_t programmed_origin(unsigned axis) const;
+  void advance_affine_origins();
   void clock_vertical_windows();
   void enter_hblank(InterruptController& interrupts, PpuTickEvents& events);
   void enter_next_line(InterruptController& interrupts, PpuTickEvents& events);

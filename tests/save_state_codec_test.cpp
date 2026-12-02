@@ -121,6 +121,48 @@ void window_latch_test() {
   expect(target->ppu().scanline_render_control().vertical_window_mask == 2,
          "v6 derives a window that stayed open across frame wrap");
 }
+void display_history_snapshot_test() {
+  using namespace gba::core;
+  auto source = std::make_unique<CoreSession>();
+  auto target = std::make_unique<CoreSession>();
+  auto& ppu = source->ppu();
+  auto& irq = source->interrupts();
+  expect(ppu.write_lcd_control(0x04000000, 0x0403), "arm bitmap BG2");
+  expect(ppu.write_lcd_control(0x04000022, 0xFF00), "set negative affine row step");
+  ppu.tick(2 * PpuTiming::kCyclesPerLine + 39, irq);
+  expect((ppu.scanline_render_control().dispcnt & 0x0400) == 0, "enable awaits third sample");
+  ppu.tick(1, irq);
+  expect((ppu.scanline_render_control().dispcnt & 0x0400) != 0, "enable matures at the sample");
+  expect(ppu.write_lcd_control(0x04000028, 0x1200), "write current line reference");
+  expect(ppu.scanline_render_control().bg_reference_x[2] == 0x1200, "reload current scanline");
+  ppu.tick(PpuTiming::kHblankFlagCycles - 40, irq);
+  expect(ppu.scanline_render_control().bg_reference_x[2] == 0x1100, "subtract one row step");
+  expect(ppu.write_lcd_control(0x04000028, 0x0500), "rewrite during HBlank");
+  expect(source->memory().write16(0x07000000, 17), "write sprite attribute before evaluation");
+  ppu.latch_oam(source->memory().oam());
+  expect(source->memory().write16(0x07000000, 35), "overwrite live OAM after evaluation");
+  const auto bytes = SaveStateCodec::encode(*source);
+  expect(SaveStateCodec::decode_into(*target, bytes).status == SaveStateDecodeStatus::ok &&
+             target->state_hash() == source->state_hash(), "codec restores display pipeline");
+  expect(target->ppu().evaluated_oam() && (*target->ppu().evaluated_oam())[0] == 17 &&
+             target->memory().oam()[0] == 35, "evaluated and live OAM stay distinct");
+  for (auto* machine : {source.get(), target.get()}) {
+    machine->ppu().tick(PpuTiming::kCyclesPerLine - PpuTiming::kHblankFlagCycles,
+                        machine->interrupts());
+    expect(machine->ppu().scanline_render_control().bg_reference_x[2] == 0x0500,
+           "HBlank rewrite sets next line directly");
+    expect(machine->ppu().write_lcd_control(0x04000000, 3), "clear BG2");
+    expect((machine->ppu().scanline_render_control().dispcnt & 0x0400) == 0,
+           "disable gates current line immediately");
+  }
+  expect(target->state_hash() == source->state_hash(), "subsequent display state replays");
+  auto corrupt = bytes;
+  corrupt[corrupt.size() - 18] ^= 0x80;  // Last byte of evaluated OAM.
+  const auto before = target->state_hash();
+  expect(SaveStateCodec::decode_into(*target, corrupt).status == SaveStateDecodeStatus::state_hash_mismatch &&
+             target->state_hash() == before, "damaged evaluated OAM cannot mutate running session");
+}
+
 void interrupt_wait_snapshot_test() {
   using namespace gba::core;
   auto source = std::make_unique<CoreSession>();
@@ -149,6 +191,9 @@ void interrupt_wait_snapshot_test() {
   auto scheduler = source->scheduler().save_state();
   scheduler.hle_work_frames = {{37, 0}};
   source->scheduler().load_state(scheduler);
+  auto legacy_display = source->ppu().save_state();
+  legacy_display.evaluated_oam.reset();  // v7 had no OAM evaluation history.
+  expect(source->ppu().load_state(legacy_display), "reconstruct historical PPU fields");
   auto v7 = SaveStateCodec::encode(*source);
   v7[4] = 7;
   v7.erase(v7.end() - 2);
@@ -159,6 +204,7 @@ void interrupt_wait_snapshot_test() {
 }  // namespace
 
 int main() {
+  display_history_snapshot_test();
   interrupt_wait_snapshot_test();
   wave_integrity_test();
   window_latch_test();

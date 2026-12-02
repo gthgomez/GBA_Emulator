@@ -151,6 +151,8 @@ class MemoryBus {
   static constexpr std::size_t kPaletteSize = 1024;
   static constexpr std::size_t kVramSize = 96 * 1024;
   static constexpr std::size_t kOamSize = 1024;
+  using Oam = std::array<std::uint8_t, kOamSize>;
+  [[nodiscard]] const Oam& oam() const { return oam_; }
   static constexpr std::size_t kGamePakRomWindowSize = 32 * 1024 * 1024;
   static constexpr std::size_t kGamePakSaveWindowSize = 64 * 1024;
   static constexpr std::size_t kSram32kSize = 32 * 1024;

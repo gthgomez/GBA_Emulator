@@ -49,10 +49,11 @@ struct SaveStateDecodeResult {
 //        hashes before deriving the latch from the saved window registers.
 //   8  : records pending IntrWait masks at each suspended IRQ depth.
 //   9  : stores per-channel startup delays when immediate DMA is pending.
+//   10 : adds sampled display enables, evaluated OAM and affine/mosaic history.
 class SaveStateCodec {
  public:
   static constexpr std::uint32_t kMagic = 0x53534247;  // GBSS, little-endian.
-  static constexpr std::uint32_t kVersion = 9;
+  static constexpr std::uint32_t kVersion = 10;
 
   [[nodiscard]] static std::vector<std::uint8_t> encode(const CoreSession& session);
   [[nodiscard]] static SaveStateDecodeResult decode_into(

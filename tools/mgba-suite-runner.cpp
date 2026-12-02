@@ -616,7 +616,8 @@ class VideoScanlineCapture {
       capturing_ = false;
       return;
     }
-    const auto stats = renderer_.render_scanline(session_->memory(), control, line);
+    const auto stats = renderer_.render_scanline(session_->memory(), control, line,
+                                                 session_->ppu().evaluated_oam());
     evidence_.active = true;
     evidence_.first_captured_scanline = 0;
     evidence_.last_captured_scanline = static_cast<std::int16_t>(line);

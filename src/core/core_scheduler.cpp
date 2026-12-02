@@ -1655,6 +1655,13 @@ CoreDeviceTickResult CoreScheduler::advance_devices(std::uint32_t cycles) {
       scanline_observer_.completed(scanline_observer_.context, ppu_.vcount());
     }
 
+    // OBJ evaluation prepares the next visible line before HBlank writes.
+    if (ppu_.line_cycle() == PpuTiming::kVisibleCycles &&
+        (ppu_.vcount() < PpuTiming::kVisibleLines - 1 ||
+         ppu_.vcount() == PpuTiming::kTotalLines - 1)) {
+      ppu_.latch_oam(memory_.oam());
+    }
+
     const auto timer0_delta = timers_.overflow_count_at(0) - timer0_before;
     const auto timer1_delta = timers_.overflow_count_at(1) - timer1_before;
     const bool immediate_dma_became_ready =

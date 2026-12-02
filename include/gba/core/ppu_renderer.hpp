@@ -31,6 +31,7 @@ struct PpuRenderControl {
   std::array<std::uint32_t, 4> bg_reference_x{};
   std::array<std::uint32_t, 4> bg_reference_y{};
   std::uint16_t mosaic = 0;
+  bool current_affine_origins = false;
   // Timed scanlines supply the vertical comparator state. Static diagnostic
   // renders have only the register rectangle.
   std::optional<std::uint8_t> vertical_window_mask{};
@@ -60,7 +61,8 @@ class PpuRenderer {
   void clear(std::uint16_t color = 0);
   [[nodiscard]] PpuRenderStats render_scanline(const MemoryBus& memory,
                                                const PpuRenderControl& control,
-                                               std::uint16_t scanline);
+                                               std::uint16_t scanline,
+                                               const MemoryBus::Oam* evaluated_oam = nullptr);
   [[nodiscard]] std::uint16_t pixel(std::uint16_t x, std::uint16_t y) const;
   [[nodiscard]] const Framebuffer& framebuffer() const;
 

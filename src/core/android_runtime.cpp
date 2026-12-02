@@ -214,7 +214,8 @@ void AndroidRuntime::capture_scanline(std::uint16_t scanline) {
     return;
   }
   const auto stats = accumulating_renderer_.render_scanline(
-      session_.memory(), session_.ppu().scanline_render_control(), scanline);
+      session_.memory(), session_.ppu().scanline_render_control(), scanline,
+      session_.ppu().evaluated_oam());
   supported_scanlines_ += stats.supported_mode ? 1U : 0U;
   ++next_scanline_;
   raster_ready_ = next_scanline_ == PpuRenderer::kScreenHeight;

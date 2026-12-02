@@ -608,6 +608,24 @@ bool parse_timers_state(Reader& reader, Timers::State& timers) {
   return true;
 }
 
+bool parse_display_history(Reader& reader, PpuTiming::State& ppu) {
+  if (reader.at_end()) return true;
+  std::uint8_t flags = 0;
+  if (!reader.read_u8(flags) || flags == 0 || flags > 7) return false;
+  if ((flags & 1U) && !reader.read_fixed(ppu.layer_enables.data(), ppu.layer_enables.size())) return false;
+  if (flags & 2U) {
+    auto& oam = ppu.evaluated_oam.emplace();
+    if (!reader.read_fixed(oam.data(), oam.size())) return false;
+  }
+  if (flags & 4U) {
+    for (auto& origin : ppu.affine_origins) {
+      if (!reader.read_u32(origin)) return false;
+    }
+    if (!reader.read_u8(ppu.mosaic_row)) return false;
+  }
+  return true;
+}
+
 bool parse_dma_state(Reader& reader, DmaController::State& dma, std::uint32_t version) {
   for (DmaController::DmaChannelState& channel : dma.channels) {
     if (!reader.read_u32(channel.source) ||
@@ -915,6 +933,18 @@ std::vector<std::uint8_t> SaveStateCodec::encode(const CoreSession& session) {
   write_io_state(out, io);
   write_scheduler_state(out, machine->scheduler);
   write_u8(out, ppu.vertical_window_mask);
+  // An empty display history has no extension. Its historical hash is unchanged.
+  const bool layers = ppu.layer_enables != decltype(ppu.layer_enables){};
+  const bool affine = ppu.mosaic_row != 0 || ppu.affine_origins != PpuTiming::AffineOrigins{};
+  if (layers || ppu.evaluated_oam || affine) {
+    write_u8(out, (layers ? 1U : 0U) | (ppu.evaluated_oam ? 2U : 0U) | (affine ? 4U : 0U));
+    if (layers) write_fixed(out, ppu.layer_enables.data(), ppu.layer_enables.size());
+    if (ppu.evaluated_oam) write_fixed(out, ppu.evaluated_oam->data(), ppu.evaluated_oam->size());
+    if (affine) {
+      for (const auto origin : ppu.affine_origins) write_u32(out, origin);
+      write_u8(out, ppu.mosaic_row);
+    }
+  }
   return out;
 }
 
@@ -972,7 +1002,8 @@ SaveStateDecodeResult SaveStateCodec::decode_into(
       bios_mode > static_cast<std::uint8_t>(BiosExecutionMode::hle) ||
       !parse_io_state(reader, io) ||
       !parse_scheduler_state(reader, scheduler, version) ||
-      (version >= 7 && !reader.read_u8(ppu.vertical_window_mask)) || !reader.at_end()) {
+      (version >= 7 && !reader.read_u8(ppu.vertical_window_mask)) ||
+      (version >= 10 && !parse_display_history(reader, ppu)) || !reader.at_end()) {
     return {SaveStateDecodeStatus::corrupt_payload, version, encoded_hash};
   }
 
@@ -1007,6 +1038,8 @@ SaveStateDecodeResult SaveStateCodec::decode_into(
   if (version < 7) {
     next->ppu.restore_legacy_vertical_windows();
   }
+
+  if (version < 10) next->ppu.restore_legacy_display_history();
 
   // Phase 3: single commit. Cannot fail.
   session.load_state(*next);

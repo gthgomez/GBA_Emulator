@@ -95,6 +95,10 @@ void PpuTiming::reset() {
   line_cycle_ = 0;
   dispstat_control_ = 0;
   lcd_control_.fill(0);
+  layer_enables_.fill(0);
+  evaluated_oam_.reset();
+  affine_origins_.fill(0);
+  mosaic_row_ = 0;
   vertical_window_mask_ = 0;
 }
 
@@ -125,7 +129,37 @@ bool PpuTiming::write_lcd_control(std::uint32_t address, std::uint16_t value) {
   }
   lcd_control_.at(lcd_control_index(address)) =
       static_cast<std::uint16_t>(value & lcd_control_read_mask(address));
+  // Either halfword write reloads the internal reference for this axis.
+  for (unsigned axis = 0; axis < affine_origins_.size(); ++axis) {
+    const auto low_address = 0x04000028U + 16U * (axis / 2U) + 4U * (axis % 2U);
+    if ((address & ~2U) == low_address) affine_origins_[axis] = programmed_origin(axis);
+  }
   return true;
+}
+
+std::uint32_t PpuTiming::programmed_origin(unsigned axis) const {
+  const auto low = lcd_control_index(0x04000028U + 16U * (axis / 2U) + 4U * (axis % 2U));
+  return lcd_control_[low] | (static_cast<std::uint32_t>(lcd_control_[low + 1] & 0xFFFU) << 16);
+}
+
+void PpuTiming::advance_affine_origins() {
+  const auto mosaic_height = 1U + ((lcd_control_[lcd_control_index(0x0400004C)] >> 4) & 15U);
+  mosaic_row_ = (mosaic_row_ + 1U) & 15U;
+  if (mosaic_row_ == mosaic_height || line_ == kVisibleLines - 1) mosaic_row_ = 0;
+  const auto dispcnt = lcd_control_[0];
+  const auto mode = dispcnt & 7U;
+  for (unsigned bg = 2; bg <= 3; ++bg) {
+    if ((layer_enables_[0] & (dispcnt >> 8U) & (1U << bg)) == 0 ||
+        mode == 0 || mode > 5 || (bg == 3 && mode != 2)) continue;
+    const bool mosaic = (lcd_control_[lcd_control_index(0x04000008U + 2U * bg)] & 0x40U) != 0;
+    if (mosaic && mosaic_row_ != 0) continue;
+    for (unsigned xy = 0; xy < 2; ++xy) {
+      const auto axis = (bg - 2U) * 2U + xy;
+      const auto reg = lcd_control_index(0x04000022U + 16U * (bg - 2U) + 4U * xy);
+      const auto step = static_cast<std::int16_t>(lcd_control_[reg]);
+      affine_origins_[axis] = (affine_origins_[axis] + step * (mosaic ? mosaic_height : 1U)) & 0x0FFFFFFFU;
+    }
+  }
 }
 
 PpuRenderControl PpuTiming::render_control() const {
@@ -181,6 +215,12 @@ PpuRenderControl PpuTiming::render_control() const {
 PpuRenderControl PpuTiming::scanline_render_control() const {
   PpuRenderControl control = render_control();
   control.vertical_window_mask = vertical_window_mask_;
+  control.current_affine_origins = true;
+  for (unsigned bg = 2; bg <= 3; ++bg) {
+    control.bg_reference_x[bg] = affine_origins_[(bg - 2) * 2];
+    control.bg_reference_y[bg] = affine_origins_[(bg - 2) * 2 + 1];
+  }
+  control.dispcnt &= static_cast<std::uint16_t>(0xE0FFU | (layer_enables_[0] << 8U));
   return control;
 }
 
@@ -204,10 +244,20 @@ PpuTickEvents PpuTiming::tick(std::uint32_t cycles, InterruptController& interru
         line_cycle_ < kHblankFlagCycles ? kHblankFlagCycles : kCyclesPerLine;
     const std::uint32_t cycles_to_event = next_event_cycle - line_cycle_;
     const std::uint32_t step = std::min(cycles, cycles_to_event);
+    // Layer enable is sampled early in HDraw and reaches the display two
+    // lines later. A cleared DISPCNT bit also gates the compositor directly.
+    constexpr unsigned layer_sample_cycle = 40;
+    const bool before_sample = line_cycle_ < layer_sample_cycle;
     const bool before_capture = line_cycle_ < kVisibleCycles;
     line_cycle_ = static_cast<std::uint16_t>(line_cycle_ + step);
     cycles -= step;
 
+    if (before_sample && line_cycle_ >= layer_sample_cycle &&
+        (line_ < kVisibleLines || line_ >= kTotalLines - 3)) {
+      layer_enables_[0] = layer_enables_[1];
+      layer_enables_[1] = layer_enables_[2];
+      layer_enables_[2] = (lcd_control_[0] >> 8U) & 31U;
+    }
     if (before_capture && line_cycle_ >= kVisibleCycles) {
       clock_vertical_windows();
     }
@@ -298,6 +348,19 @@ std::uint64_t PpuTiming::state_hash() const {
   if (vertical_window_mask_ != 0) {
     hasher.add_u8(vertical_window_mask_);
   }
+  if (layer_enables_ != decltype(layer_enables_){}) {
+    hasher.add_u8(0x4C);
+    hasher.add_bytes(layer_enables_);
+  }
+  if (evaluated_oam_) {
+    hasher.add_u8(0x4F);
+    hasher.add_bytes(*evaluated_oam_);
+  }
+  if (affine_origins_ != AffineOrigins{} || mosaic_row_ != 0) {
+    hasher.add_u8(0x41);
+    for (const auto origin : affine_origins_) hasher.add_u32(origin);
+    hasher.add_u8(mosaic_row_);
+  }
   return hasher.value();
 }
 
@@ -308,11 +371,19 @@ PpuTiming::State PpuTiming::save_state() const {
   state.dispstat_control = dispstat_control_;
   state.lcd_control = lcd_control_;
   state.vertical_window_mask = vertical_window_mask_;
+  state.layer_enables = layer_enables_;
+  state.evaluated_oam = evaluated_oam_;
+  state.affine_origins = affine_origins_;
+  state.mosaic_row = mosaic_row_;
   return state;
 }
 
 bool PpuTiming::load_state(const State& state) {
-  if (state.vertical_window_mask > 3) {
+  if (state.vertical_window_mask > 3 || state.mosaic_row > 15 ||
+      std::any_of(state.layer_enables.begin(), state.layer_enables.end(),
+                  [](auto bits) { return bits > 31; }) ||
+      std::any_of(state.affine_origins.begin(), state.affine_origins.end(),
+                  [](auto origin) { return origin > 0x0FFFFFFFU; })) {
     return false;
   }
   line_ = state.line;
@@ -320,7 +391,27 @@ bool PpuTiming::load_state(const State& state) {
   dispstat_control_ = state.dispstat_control;
   lcd_control_ = state.lcd_control;
   vertical_window_mask_ = state.vertical_window_mask;
+  layer_enables_ = state.layer_enables;
+  evaluated_oam_ = state.evaluated_oam;
+  affine_origins_ = state.affine_origins;
+  mosaic_row_ = state.mosaic_row;
   return true;
+}
+
+void PpuTiming::restore_legacy_display_history() {
+  // Old files only recorded programmed registers. Reconstruct their static
+  // frame-origin interpretation after validating their original machine hash.
+  layer_enables_.fill((lcd_control_[0] >> 8U) & 31U);
+  const auto row = line_ < kVisibleLines ? line_ + (line_cycle_ >= kHblankFlagCycles) : 0;
+  const auto height = 1U + ((lcd_control_[lcd_control_index(0x0400004C)] >> 4) & 15U);
+  mosaic_row_ = row % height;
+  for (unsigned axis = 0; axis < affine_origins_.size(); ++axis) {
+    const auto reg = lcd_control_index(0x04000022U + (axis / 2) * 16U + (axis % 2) * 4U);
+    const auto bgcnt = lcd_control_index(0x0400000CU + (axis / 2) * 2U);
+    const auto sampled = (lcd_control_[bgcnt] & 0x40U) ? row - mosaic_row_ : row;
+    affine_origins_[axis] = (programmed_origin(axis) +
+        sampled * static_cast<std::int16_t>(lcd_control_[reg])) & 0x0FFFFFFFU;
+  }
 }
 
 void PpuTiming::restore_legacy_vertical_windows() {
@@ -346,6 +437,7 @@ void PpuTiming::enter_hblank(InterruptController& interrupts, PpuTickEvents& eve
   // visible-only even though the DISPSTAT HBlank flag/IRQ assert at
   // kHblankFlagCycles on every line (PpuTiming::hblank()).
   if (line_ < kVisibleLines) {
+    advance_affine_origins();
     ++events.hblank_entries;
   }
   if (hblank_irq_enabled()) {
@@ -358,6 +450,10 @@ void PpuTiming::enter_next_line(InterruptController& interrupts, PpuTickEvents& 
   ++line_;
   if (line_ == kTotalLines) {
     line_ = 0;
+    for (unsigned axis = 0; axis < affine_origins_.size(); ++axis) {
+      affine_origins_[axis] = programmed_origin(axis);
+    }
+    mosaic_row_ = 0;
   }
 
   if (line_ == kVisibleLines && vblank_irq_enabled()) {
