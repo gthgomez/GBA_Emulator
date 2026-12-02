@@ -79,6 +79,7 @@ DesktopApp::DesktopApp(HostOptions options)
     : options_(std::move(options)), override_rom_path_(options_.rom_path) {}
 
 DesktopApp::~DesktopApp() {
+  audio_playing_.store(false, std::memory_order_relaxed);
   collect_save_state(true);
   close_all_gamepads();
   if (audio_stream_ != nullptr) {
@@ -147,14 +148,19 @@ bool DesktopApp::init_audio() {
   spec.channels = kAudioChannels;
   spec.freq = static_cast<int>(gba::core::Apu::kAudioSampleRate);
   audio_stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec,
-                                            nullptr, nullptr);
+                                            observe_audio_demand, this);
   if (audio_stream_ == nullptr) {
     std::cerr << "gba-desktop: audio device unavailable (" << SDL_GetError()
               << "); continuing without sound\n";
     return false;
   }
   prime_audio_queue();
-  SDL_ResumeAudioStreamDevice(audio_stream_);
+  if (!SDL_ResumeAudioStreamDevice(audio_stream_)) {
+    report_audio_error("resume");
+    SDL_DestroyAudioStream(audio_stream_);
+    audio_stream_ = nullptr;
+    return false;
+  }
   return true;
 }
 
@@ -776,6 +782,7 @@ void DesktopApp::update_window_title() {
 }
 
 void DesktopApp::show_controls() {
+  audio_playing_.store(false, std::memory_order_relaxed);
   SDL_ShowSimpleMessageBox(
       SDL_MESSAGEBOX_INFORMATION, "GBA controls",
       "D-pad    Arrow keys\nA / B    Z / X\nStart / Select    Enter / Backspace\n"
@@ -853,54 +860,79 @@ void DesktopApp::handle_event(const union SDL_Event& event) {
   }
 }
 
-void DesktopApp::clear_queued_audio() {
-  if (audio_stream_ != nullptr) {
-    SDL_ClearAudioStream(audio_stream_);
-    if (!paused_ && !mute_) {
-      prime_audio_queue();
-    }
+void SDLCALL DesktopApp::observe_audio_demand(void* context, SDL_AudioStream*, int additional, int) {
+  auto& app = *static_cast<DesktopApp*>(context);
+  if (additional > 0 && app.audio_playing_.load(std::memory_order_relaxed)) {
+    app.audio_short_requests_.fetch_add(1, std::memory_order_relaxed);
+    app.audio_short_source_bytes_.fetch_add(static_cast<unsigned>(additional), std::memory_order_relaxed);
   }
 }
 
-void DesktopApp::prime_audio_queue() {
-  if (audio_stream_ == nullptr) {
+void DesktopApp::report_audio_error(const char* operation) {
+  if (++stats_.audio_stream_errors == 1) {
+    std::cerr << "gba-desktop: audio " << operation << " failed (" << SDL_GetError() << ")\n";
+  }
+}
+
+void DesktopApp::clear_queued_audio() {
+  audio_playing_.store(false, std::memory_order_relaxed);
+  if (!audio_stream_) return;
+  if (!SDL_ClearAudioStream(audio_stream_)) {
+    report_audio_error("clear");
     return;
   }
-  // Restore the same 62.5 ms lead after a queue reset as at startup. Without
-  // this lead, resuming can repeatedly starve the device even on timely frames.
-  const std::array<gba::core::ApuMixedSample, 2048> initial_silence{};
-  if (!SDL_PutAudioStreamData(audio_stream_, initial_silence.data(),
-                              static_cast<int>(sizeof(initial_silence)))) {
-    std::cerr << "gba-desktop: cannot prime audio queue (" << SDL_GetError() << ")\n";
+  if (!paused_ && !mute_ && !rom_dialog_) prime_audio_queue();
+}
+
+bool DesktopApp::prime_audio_queue() {
+  // At 32768 Hz this restores 62.5 ms of source lead.
+  static constexpr std::array<gba::core::ApuMixedSample, 2048> silence{};
+  if (!SDL_PutAudioStreamData(audio_stream_, silence.data(), static_cast<int>(sizeof(silence)))) {
+    report_audio_error("prime");
+    return false;
   }
+  stats_.audio_silence_frames += silence.size();
+  return true;
 }
 
 void DesktopApp::push_audio() {
-  if (audio_stream_ == nullptr || mute_) {
-    return;
-  }
+  if (!audio_stream_ || mute_) return;
   const auto& batch = runtime_.last_audio_batch();
   if (batch.empty()) {
+    audio_playing_.store(false, std::memory_order_relaxed);
     return;
   }
-  constexpr int kBytesPerFrame = kAudioChannels * static_cast<int>(sizeof(std::int16_t));
-  const int queued_bytes = SDL_GetAudioStreamAvailable(audio_stream_);
-  if (queued_bytes > static_cast<int>(kAudioBackpressureFrames) * kBytesPerFrame) {
-    // Sink is not draining (stalled device): drop queued audio instead of
-    // growing memory or falling ever further behind.
-    SDL_ClearAudioStream(audio_stream_);
+
+  constexpr int frame_bytes = sizeof(gba::core::ApuMixedSample);
+  static_assert(frame_bytes == kAudioChannels * sizeof(std::int16_t));
+  const int queued = SDL_GetAudioStreamQueued(audio_stream_);       // Unconverted source bytes.
+  const int available = SDL_GetAudioStreamAvailable(audio_stream_); // Convertible output bytes.
+  if (queued < 0 || available < 0) {
+    report_audio_error("query");
+    return;
   }
-  SDL_PutAudioStreamData(audio_stream_, batch.data(),
-                         static_cast<int>(batch.size() * sizeof(gba::core::ApuMixedSample)));
-  stats_.audio_samples_consumed += batch.size();
-  stats_.audio_buffer_fill = static_cast<std::uint32_t>(
-      SDL_GetAudioStreamAvailable(audio_stream_) / kBytesPerFrame);
-  // Heuristic underrun signal: the device had fully drained its queue when
-  // this frame's samples arrived. It is a proxy for audible glitches, not a
-  // direct measurement of them.
-  if (queued_bytes <= 0) {
-    ++stats_.audio_underruns;
+  if (queued / frame_bytes >= static_cast<int>(kAudioBackpressureFrames)) {
+    // Keep buffered time bounded when the device stalls or the user fast-forwards.
+    if (!SDL_ClearAudioStream(audio_stream_)) {
+      report_audio_error("clear backlog");
+      return;
+    }
+    stats_.audio_dropped_frames += static_cast<unsigned>(queued / frame_bytes);
+  } else if (available == 0) {
+    ++stats_.audio_empty_polls;
+    const bool recovering = audio_playing_.load(std::memory_order_relaxed);
+    if (!prime_audio_queue()) return;
+    if (recovering) ++stats_.audio_recoveries;
   }
+  if (!SDL_PutAudioStreamData(audio_stream_, batch.data(), static_cast<int>(batch.size() * frame_bytes))) {
+    report_audio_error("submit");
+    return;
+  }
+  stats_.audio_frames_submitted += batch.size();
+  audio_playing_.store(true, std::memory_order_relaxed);
+  const int after = SDL_GetAudioStreamQueued(audio_stream_);
+  if (after < 0) report_audio_error("query after submit");
+  else stats_.audio_buffer_fill = static_cast<std::uint32_t>(after / frame_bytes);
 }
 
 bool DesktopApp::capture_window_screenshot() {
@@ -1021,6 +1053,7 @@ int DesktopApp::run() {
           2, buttons, nullptr,
       };
       int choice = 0;
+      audio_playing_.store(false, std::memory_order_relaxed);
       if (SDL_ShowMessageBox(&warning, &choice)) {
         if (choice == 1) {
           return 3;
@@ -1122,7 +1155,13 @@ int DesktopApp::run() {
       total > 0.0 ? static_cast<double>(stats_.frames_presented) / total : 0.0;
   std::cerr << "gba-desktop: session ended (" << stats_.frames_presented << " frames, "
             << stats_.host_fps << " fps last window, " << average_fps << " fps average, "
-            << stats_.audio_underruns << " audio underruns)\n";
+            << stats_.audio_empty_polls << " observed empty audio queues)\n";
+  std::cerr << "gba-desktop: audio (source_frames=" << stats_.audio_frames_submitted
+            << ", silence_frames=" << stats_.audio_silence_frames << ", recoveries=" << stats_.audio_recoveries
+            << ", dropped_source_frames=" << stats_.audio_dropped_frames << ", last_queued_frames=" << stats_.audio_buffer_fill
+            << ", short_requests=" << audio_short_requests_.load(std::memory_order_relaxed)
+            << ", short_source_bytes_estimate=" << audio_short_source_bytes_.load(std::memory_order_relaxed)
+            << ", stream_errors=" << stats_.audio_stream_errors << ")\n";
   if (options_.frame_timing) {
     std::cerr << "gba-desktop: presentation intervals (count=" << frame_intervals.count()
               << ", p95_upper_ms=" << frame_intervals.percentile_upper_ms(95)

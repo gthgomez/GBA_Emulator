@@ -8,6 +8,7 @@
 #include "gba/core/save_state_codec.hpp"
 #include "async_save_writer.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -53,8 +54,12 @@ struct HostOptions {
 
 struct HostStats {
   std::uint64_t frames_presented = 0;
-  std::uint64_t audio_samples_consumed = 0;
-  std::uint64_t audio_underruns = 0;
+  std::uint64_t audio_frames_submitted = 0;
+  std::uint64_t audio_empty_polls = 0;
+  std::uint64_t audio_recoveries = 0;
+  std::uint64_t audio_silence_frames = 0;
+  std::uint64_t audio_dropped_frames = 0;
+  std::uint64_t audio_stream_errors = 0;
   std::uint32_t audio_buffer_fill = 0;  // frames, latest observation
   double host_fps = 0.0;
   double avg_frame_ms = 0.0;
@@ -108,7 +113,9 @@ class DesktopApp {
   bool capture_window_screenshot();
   void push_audio();
   void clear_queued_audio();
-  void prime_audio_queue();
+  bool prime_audio_queue();
+  void report_audio_error(const char* operation);
+  static void SDLCALL observe_audio_demand(void* context, SDL_AudioStream*, int additional, int total);
   void pace_frame(bool fast_forward);
   void toggle_fullscreen();
   // Flushes changed cartridge progress, bypassing the interval when forced.
@@ -139,6 +146,9 @@ class DesktopApp {
   SDL_Renderer* renderer_ = nullptr;
   SDL_Texture* texture_ = nullptr;
   SDL_AudioStream* audio_stream_ = nullptr;
+  std::atomic<bool> audio_playing_{false};
+  std::atomic<std::uint64_t> audio_short_requests_{0};
+  std::atomic<std::uint64_t> audio_short_source_bytes_{0};
 
   // Input is aggregated from independent sources so an idle gamepad can never
   // cancel a held key (and two gamepads cannot cancel one another).
