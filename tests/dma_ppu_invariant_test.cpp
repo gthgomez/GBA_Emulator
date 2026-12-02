@@ -36,16 +36,16 @@ void test_raster_event_ordering(bool long_dma) {
                                     static_cast<std::uint16_t>(line + 1U)),
            "bulk raster scroll table seeds");
   }
-  // DMA1 scrolls once per visible HBlank, including HBlanks crossed by DMA0.
-  session->dma().write_source(1, 0x02000000U);
-  session->dma().write_destination(1, 0x04000010U);
-  session->dma().write_word_count(1, 1);
-  session->dma().write_control(1, 0xA240U);
+  // DMA0 scrolls once per visible HBlank, including HBlanks crossed by lower-priority DMA1.
+  session->dma().write_source(0, 0x02000000U);
+  session->dma().write_destination(0, 0x04000010U);
+  session->dma().write_word_count(0, 1);
+  session->dma().write_control(0, 0xA240U);
   if (long_dma) {
-    session->dma().write_source(0, 0x02001000U);
-    session->dma().write_destination(0, 0x03000000U);
-    session->dma().write_word_count(0, 400);
-    session->dma().write_control(0, 0xA000U);  // One shot; spans a scanline.
+    session->dma().write_source(1, 0x02001000U);
+    session->dma().write_destination(1, 0x03000000U);
+    session->dma().write_word_count(1, 400);
+    session->dma().write_control(1, 0xA000U);  // One shot; spans a scanline.
   }
   (void)session->scheduler().advance_devices(959);
   expect(trace.lines.empty(), "cycle 959 has no completed visible row");
@@ -106,6 +106,62 @@ void test_long_dma_with_many_hblanks() {
   expect(session->scheduler().scheduler_cycles() ==
              PpuTiming::kHblankFlagCycles + result.triggered_dma.bus_cycles,
          "all long DMA time remains charged");
+}
+
+void test_lower_priority_raster_waits_for_the_bus(bool immediate) {
+  using namespace gba::core;
+  auto session = std::make_unique<CoreSession>();
+  RasterTrace trace{session.get(), {}, {}};
+  session->scheduler().set_scanline_observer({&trace, trace_scanline});
+  expect(session->memory().write16(0x02000000, 7), "deferred scroll source");
+  session->dma().write_source(3, 0x02000000);
+  session->dma().write_destination(3, 0x04000010);
+  session->dma().write_word_count(3, 1);
+  session->dma().write_control(3, 0xA240);  // Repeating HBlank scroll.
+  session->dma().write_source(0, 0x02001000);
+  session->dma().write_destination(0, 0x02002000);
+  session->dma().write_word_count(0, 1000);
+  session->dma().write_control(0, immediate ? 0x8540 : 0xA540);
+  const auto tick = session->scheduler().advance_devices(
+      immediate ? session->dma().cycles_until_immediate_ready() : PpuTiming::kHblankFlagCycles);
+  expect(trace.scroll.size() > 3, "DMA0 holds the bus across several lines");
+  for (const auto scroll : trace.scroll) {
+    expect(scroll == 0, "DMA3 cannot write scroll while DMA0 holds the bus");
+  }
+  expect(tick.immediate_dma.channels_executed == (immediate ? 1 : 0) &&
+             tick.triggered_dma.units_transferred == (immediate ? 1U : 1001U) &&
+             session->ppu().render_control().bg_scroll_x[0] == 7,
+         "the latched lower-priority request runs once after DMA0");
+}
+
+void test_fifo_refill_during_a_bulk_interval() {
+  using namespace gba::core;
+  const auto run = [](std::uint32_t interval) {
+    auto session = std::make_unique<CoreSession>();
+    session->apu().write_soundcnt_x(0x0080);
+    session->apu().write_soundcnt_h(0x0304);
+    for (std::uint32_t i = 0; i < 128; ++i) {
+      expect(session->memory().write32(0x02000000 + 4 * i, i * 0x01010101U),
+             "seed PCM DMA source");
+    }
+    session->dma().write_source(1, 0x02000000);
+    session->dma().write_destination(1, 0x040000A0);
+    session->dma().write_control(1, 0xB640);  // Repeating FIFO A.
+    session->timers().write_reload(0, 0xFF80);
+    session->timers().write_control(0, 0x0080);
+    for (std::uint32_t i = 0; i < 5000; i += interval) {
+      (void)session->scheduler().advance_devices(interval);
+    }
+    return session;
+  };
+  const auto scalar = run(1);
+  const auto bulk = run(5000);
+  expect(scalar->dma().save_state().channels[1].current_source > 0x02000020,
+         "fixture consumes multiple FIFO DMA bursts");
+  expect(scalar->dma().state_hash() == bulk->dma().state_hash() &&
+             scalar->apu().state_hash() == bulk->apu().state_hash() &&
+             scalar->scheduler().scheduler_cycles() == bulk->scheduler().scheduler_cycles(),
+         "bulk clocking preserves the sample stream and every FIFO DMA charge");
 }
 
 }  // namespace
@@ -836,6 +892,9 @@ int main() {
   test_raster_event_ordering(false);
   test_raster_event_ordering(true);
   test_long_dma_with_many_hblanks();
+  test_lower_priority_raster_waits_for_the_bus(true);
+  test_lower_priority_raster_waits_for_the_bus(false);
+  test_fifo_refill_during_a_bulk_interval();
   std::cout << "dma_ppu_invariant_test: PASS\n";
   return 0;
 }

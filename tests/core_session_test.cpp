@@ -272,6 +272,39 @@ int main() {
   expect(masked_halt->step().instruction == kAddR0R0Imm1,
          "post-Halt guest instruction executes once the BIOS has returned");
 
+  {
+    auto dma_wake = std::make_unique<CoreSession>();
+    dma_wake->configure_for_game_boot();
+    dma_wake->interrupts().write_interrupt_enable(1U << 8);  // DMA0 only.
+    dma_wake->dma().write_source(0, 0x02000000);
+    dma_wake->dma().write_destination(0, 0x03000000);
+    dma_wake->dma().write_word_count(0, 1);
+    dma_wake->dma().write_control(0, 0xE000);
+    (void)dma_wake->scheduler().advance_devices(PpuTiming::kHblankFlagCycles - 5);
+    dma_wake->scheduler().halt_until_interrupt();
+    const auto wake = dma_wake->step();
+    expect(wake.step && !dma_wake->scheduler().halted() &&
+               wake.step->devices.triggered_dma.channels_executed == 1 &&
+               dma_wake->ppu().line_cycle() ==
+                   PpuTiming::kHblankFlagCycles + wake.step->devices.triggered_dma.bus_cycles + 1,
+           "DMA completion wakes Halt as soon as the HBlank transfer releases the bus");
+  }
+  auto sound_wake = std::make_unique<CoreSession>();
+  sound_wake->configure_for_game_boot();
+  sound_wake->apu().write_soundcnt_x(0x0080);
+  sound_wake->apu().write_soundcnt_h(0x0304);
+  sound_wake->apu().write_fifo(gba::core::DirectSoundChannel::a, 0x04030201);
+  sound_wake->timers().write_reload(0, 0xFFF0);
+  sound_wake->timers().write_control(0, 0x00C0);
+  sound_wake->interrupts().write_interrupt_enable(1U << static_cast<unsigned>(InterruptSource::timer0));
+  sound_wake->interrupts().write_ime(0);
+  sound_wake->scheduler().halt_until_interrupt();
+  const auto timer_wake = sound_wake->step();
+  expect(timer_wake.step && timer_wake.step->devices.apu_timer_events == 1 &&
+             timer_wake.step->devices.last_direct_sound.fifo_a.produced &&
+             timer_wake.step->devices.last_direct_sound.fifo_a.sample == 1,
+         "Halt wake reports the FIFO sample produced by the timer that woke the CPU");
+
   auto div_hle = std::make_unique<CoreSession>();
   div_hle->bios().set_mode(BiosExecutionMode::hle);
   std::vector<std::uint8_t> swi_rom(256);

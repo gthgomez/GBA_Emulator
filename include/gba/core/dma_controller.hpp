@@ -102,6 +102,13 @@ class DmaController {
                                              Apu& apu,
                                              InterruptController& interrupts,
                                              const WaitStateControl* waitcnt = nullptr);
+  // The scheduler latches requests by channel and signals completion after
+  // its bus cycles elapse. Standalone run_* calls complete synchronously.
+  [[nodiscard]] bool accepts_request(std::size_t channel, DmaTrigger trigger) const;
+  [[nodiscard]] DmaRunResult begin_request(std::size_t channel, DmaTrigger trigger,
+                                           MemoryBus& memory, Apu* apu,
+                                           const WaitStateControl* waitcnt);
+  static void signal_completion(std::size_t channel, InterruptController& interrupts);
 
   [[nodiscard]] State save_state() const;
   [[nodiscard]] bool load_state(const State& state);
@@ -125,7 +132,6 @@ class DmaController {
   [[nodiscard]] static std::uint32_t effective_destination_address(std::size_t channel,
                                                                    std::uint32_t address);
   [[nodiscard]] bool execute_channel(std::size_t channel, MemoryBus& memory,
-                                     InterruptController& interrupts,
                                      const WaitStateControl* waitcnt,
                                      std::uint32_t& units_transferred,
                                      std::uint32_t& bus_cycles,
@@ -133,7 +139,6 @@ class DmaController {
   [[nodiscard]] bool execute_sound_fifo_channel(std::size_t channel,
                                                 DirectSoundChannel fifo,
                                                 MemoryBus& memory, Apu& apu,
-                                                InterruptController& interrupts,
                                                 const WaitStateControl* waitcnt,
                                                 std::uint32_t& units_transferred,
                                                 std::uint32_t& bus_cycles);
