@@ -325,6 +325,11 @@ void write_scheduler_state(std::vector<std::uint8_t>& out,
   for (const auto& frame : scheduler.hle_work_frames) {
     write_u64(out, frame.remaining_cycles);
     write_u32(out, frame.owner_irq_depth);
+    write_bool(out, frame.interrupt_mask.has_value());
+    if (frame.interrupt_mask) {
+      write_u16(out, *frame.interrupt_mask);
+      write_bool(out, frame.restore_irq_disable);
+    }
   }
 }
 
@@ -802,6 +807,15 @@ bool parse_scheduler_state(Reader& reader, CoreSchedulerState& scheduler,
           (i != 0 && frame.owner_irq_depth <=
                          scheduler.hle_work_frames.back().owner_irq_depth)) {
         return false;
+      }
+      if (version >= 8) {
+        bool waiting = false;
+        if (!reader.read_bool(waiting)) return false;
+        if (waiting) {
+          std::uint16_t mask = 0;
+          if (!reader.read_u16(mask) || !reader.read_bool(frame.restore_irq_disable)) return false;
+          frame.interrupt_mask = mask;
+        }
       }
       scheduler.hle_work_frames.push_back(frame);
     }

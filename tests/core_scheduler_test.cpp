@@ -2369,39 +2369,46 @@ int main() {
   gba::core::CoreScheduler vblank_scheduler(cpu, memory, interrupts, timers, dma, ppu, apu,
                                             waitcnt, vblank_bios);
   std::vector<std::uint8_t> vblank_irq_rom(256);
-  write_rom_halfword(vblank_irq_rom, 0, 0x4700U);
-  expect(memory.load_game_pak_rom(vblank_irq_rom), "VBlankIntrWait IRQ handler ROM loads");
-  expect(memory.write32(0x03007FFCU, 0x08000001U),
-         "VBlankIntrWait user handler pointer writes");
-  interrupts.write_interrupt_enable(irq_bit(gba::core::InterruptSource::vblank));
-  interrupts.write_ime(1);
-  expect(cpu.set_cpsr(0x0000001FU | 0x20U),
-         "VBlankIntrWait seed enters Thumb system mode");
+  write_rom_halfword(vblank_irq_rom, 0, 0x4770U);    // bx lr
+  write_rom_halfword(vblank_irq_rom, 0x20, 0xDF05U); // swi 5
+  write_rom_halfword(vblank_irq_rom, 0x22, 0x2263U); // mov r2, #99
+  expect(memory.load_game_pak_rom(vblank_irq_rom), "VBlankIntrWait test ROM loads");
+  expect(memory.write32(0x03007FFCU, 0x08000001U), "install Thumb IRQ handler");
+  constexpr auto check_flags = gba::core::BiosHleConstants::kInterruptCheckFlags;
+  expect(memory.write32(check_flags, 0xCAFE0003), "seed old BIOS flags and adjacent halfword");
+  expect(cpu.set_cpsr(0xBF), "enter Thumb system mode with IRQs masked");
   cpu.set_register(Arm7tdmi::kPc, kGamePakProgramBase + 0x20U);
-  ppu.tick(gba::core::PpuTiming::kCyclesPerFrame, interrupts);
-  interrupts.request(gba::core::InterruptSource::vblank);
-  expect(memory.write16(kGamePakProgramBase + 0x20U, 0xDF05U),
-         "VBlankIntrWait seeds Thumb SWI 5");
-  const gba::core::CoreSchedulerFetchStepResult vblank_wait = vblank_scheduler.step_from_pc();
-  expect(vblank_wait.step.has_value(), "VBlankIntrWait SWI 5 executes");
-  expect(vblank_wait.step->cpu_step.status == ExecuteStatus::executed,
-         "VBlankIntrWait SWI 5 reports executed");
-  expect(cpu.register_value(Arm7tdmi::kPc) == kGamePakProgramBase + 0x22U,
-         "VBlankIntrWait SWI 5 advances Thumb PC past SWI");
-  expect(vblank_scheduler.service_pending_irq(),
-         "VBlankIntrWait services pending VBlank IRQ after SWI 5");
-  expect(cpu.register_value(Arm7tdmi::kPc) == 0x18,
-         "VBlankIntrWait IRQ service vectors to BIOS IRQ address");
-  expect(vblank_scheduler.step_from_pc().step.has_value(),
-         "VBlankIntrWait dispatches to user handler");
-  expect(vblank_scheduler.step_from_pc().step.has_value(),
-         "VBlankIntrWait user handler returns to sentinel");
-  const gba::core::CoreSchedulerFetchStepResult vblank_return =
-      vblank_scheduler.step_from_pc();
-  expect(vblank_return.step.has_value(),
-         "VBlankIntrWait sentinel restores interrupted context");
-  expect(cpu.register_value(Arm7tdmi::kPc) != gba::core::BiosHleConstants::kIrqReturnSentinelPc,
-         "VBlankIntrWait sentinel does not stall PC");
+  interrupts.write_interrupt_enable(3);
+  const auto vblank_wait = vblank_scheduler.step_from_pc();
+  expect(vblank_wait.instruction == 0xDF05U && vblank_wait.step &&
+             vblank_wait.step->cpu_step.status == ExecuteStatus::executed,
+         "execute the VBlankIntrWait SWI from the fetched ROM");
+  expect_read32(memory, check_flags, 0xCAFE0002, "discard old VBlank only");
+  expect(interrupts.master_enabled() && !cpu.irq_disabled(), "BIOS enables IRQ service");
+  const auto run_handler = [&](gba::core::InterruptSource source, bool set_bios_flag) {
+    interrupts.request(source);
+    expect(vblank_scheduler.step_from_pc().step->irq_serviced, "waiting CPU admits IRQ");
+    expect(cpu.register_value(15) == 0x18, "admission vectors to BIOS");
+    expect(vblank_scheduler.step_from_pc().step.has_value(), "dispatch user vector");
+    expect(vblank_scheduler.step_from_pc().instruction == 0x4770, "handler returns with bx lr");
+    interrupts.write_interrupt_flags(irq_bit(source));
+    if (set_bios_flag) {
+      const auto flags = memory.read16(check_flags).value();
+      expect(memory.write16(check_flags, flags | irq_bit(source)), "handler records BIOS flag");
+    }
+    expect(vblank_scheduler.step_from_pc().step.has_value(), "resume interrupted context");
+    expect(cpu.register_value(15) == kGamePakProgramBase + 0x22U, "restore next Thumb PC");
+  };
+  run_handler(gba::core::InterruptSource::hblank, true);
+  run_handler(gba::core::InterruptSource::vblank, false);
+  expect(!vblank_scheduler.save_state().hle_work_frames.empty() && cpu.register_value(2) != 99,
+         "acknowledging IF without setting the BIOS flag leaves the caller waiting");
+  run_handler(gba::core::InterruptSource::vblank, true);
+  for (unsigned n = 0; n < 32 && cpu.register_value(2) != 99; ++n) {
+    (void)vblank_scheduler.step_from_pc();
+  }
+  expect(cpu.register_value(2) == 99 && cpu.irq_disabled(), "return to caller and restore CPSR.I");
+  expect_read32(memory, check_flags, 0xCAFE0002, "consume matched flag and preserve other guest bytes");
 
   cpu.reset();
   memory.reset();
@@ -2679,110 +2686,31 @@ int main() {
   }
 
   // ------------------------------------------------------------------
-  // S4 guards: IntrWait (SWI 4) wake phases must stay cycle-exact now that
-  // the busy-spin batches device advancement into deterministic chunks.
+  // Moving the VBlank edge within a 64-cycle idle chunk moves IRQ admission
+  // by exactly the same distance. A pending hardware IF alone cannot finish IntrWait.
   {
-    gba::core::BiosController intr_wait_bios;
-    intr_wait_bios.set_mode(gba::core::BiosExecutionMode::hle);
-    gba::core::CoreScheduler intr_wait_scheduler(cpu, memory, interrupts, timers,
-                                                 dma, ppu, apu, waitcnt,
-                                                 intr_wait_bios);
-    constexpr std::uint16_t kVblankIrqEnableDispstat = 0x0008U;
-    constexpr std::uint32_t kVblankEdge =
-        static_cast<std::uint32_t>(PpuTiming::kVisibleLines) * PpuTiming::kCyclesPerLine;
-
-    auto seed_intr_wait = [&](bool preset_flag) {
-      cpu.reset();
-      memory.reset();
-      timers.reset();
-      ppu.reset();
-      apu.reset();
-      dma.reset();
-      interrupts.reset();
-      intr_wait_scheduler.reset_scheduler_cycles();
-      intr_wait_scheduler.load_state(gba::core::CoreSchedulerState{});
-      std::vector<std::uint8_t> intr_wait_rom(256);
-      write_rom_halfword(intr_wait_rom, 0x20U, 0xDF04U);
-      expect(memory.load_game_pak_rom(intr_wait_rom), "IntrWait guard ROM loads");
-      expect(cpu.set_cpsr(0x0000001FU | 0x20U),
-             "IntrWait guard enters Thumb system mode");
-      cpu.set_register(Arm7tdmi::kPc, kGamePakProgramBase + 0x20U);
-      cpu.set_register(0, 0);  // r0: do not discard old flags
-      cpu.set_register(1, irq_bit(gba::core::InterruptSource::vblank));  // r1: mask
-      interrupts.write_interrupt_enable(
-          irq_bit(gba::core::InterruptSource::vblank));
-      interrupts.write_ime(1);
-      ppu.write_dispstat(kVblankIrqEnableDispstat);
-      ppu.tick(kVblankEdge - 30U, interrupts);
-      expect(!ppu.vblank(), "IntrWait guard starts before the VBlank edge");
-      if (preset_flag) {
-        interrupts.request(gba::core::InterruptSource::vblank);
-      }
+    gba::core::BiosController wait_bios;
+    wait_bios.set_mode(gba::core::BiosExecutionMode::hle);
+    gba::core::CoreScheduler wait(cpu, memory, interrupts, timers, dma, ppu, apu, waitcnt, wait_bios);
+    const auto run = [&](unsigned distance) {
+      cpu.reset(); memory.reset(); interrupts.reset(); timers.reset();
+      dma.reset(); ppu.reset(); apu.reset(); wait.load_state({});
+      std::vector<std::uint8_t> rom(256);
+      write_rom_halfword(rom, 0, 0xDF04);
+      expect(memory.load_game_pak_rom(rom), "load IntrWait edge fixture");
+      expect(cpu.set_cpsr(0x3F), "Thumb system mode");
+      cpu.set_register(15, kGamePakProgramBase);
+      cpu.set_register(1, 1);
+      interrupts.write_interrupt_enable(1);
+      ppu.write_dispstat(0x0008);
+      ppu.tick(PpuTiming::kVisibleLines * PpuTiming::kCyclesPerLine - distance, interrupts);
+      expect(wait.step_from_pc().instruction == 0xDF04, "fetch SWI 4");
+      const auto wake = wait.step_from_pc();
+      expect(wake.step && wake.step->irq_serviced && ppu.vblank(), "admit VBlank during wait");
+      return wait.scheduler_cycles();
     };
-
-    // Control: IF pre-set so the wait exits without spinning.
-    seed_intr_wait(true);
-    const gba::core::CoreSchedulerFetchStepResult intr_wait_control =
-        intr_wait_scheduler.step_from_pc();
-    expect(intr_wait_control.step.has_value() &&
-               intr_wait_control.step->cpu_step.status == ExecuteStatus::executed,
-           "pre-flagged IntrWait executes");
-    // IME is enabled and IF was pre-set, so the scheduler correctly services
-    // the pending IRQ right after the SWI body returns (vectors to 0x18).
-    expect(intr_wait_control.step->irq_serviced,
-           "pre-flagged IntrWait services its already-pending IRQ");
-    const std::uint64_t intr_wait_control_cycles =
-        intr_wait_scheduler.scheduler_cycles();
-    const std::uint32_t intr_wait_control_frame_after = ppu.frame_cycle();
-
-    // Timed run A: the VBlank flag fires naturally mid-wait; batched
-    // advancement must land the wake exactly on the edge 30 cycles ahead.
-    seed_intr_wait(false);
-    const gba::core::CoreSchedulerFetchStepResult intr_wait_timed_a =
-        intr_wait_scheduler.step_from_pc();
-    expect(intr_wait_timed_a.step.has_value() &&
-               intr_wait_timed_a.step->cpu_step.status == ExecuteStatus::executed,
-           "edge-crossing IntrWait executes");
-    const std::uint64_t intr_wait_timed_a_cycles =
-        intr_wait_scheduler.scheduler_cycles();
-    const std::uint32_t intr_wait_timed_a_frame_cycle = ppu.frame_cycle();
-    expect(intr_wait_timed_a_cycles > intr_wait_control_cycles,
-           "edge-crossing IntrWait spins device cycles until the VBlank edge");
-    expect(interrupts.requested(gba::core::InterruptSource::vblank) && ppu.vblank(),
-           "edge-crossing IntrWait wakes on the raised VBlank flag");
-
-    // Timed run B: identical reseed must reproduce run A bit-for-bit.
-    seed_intr_wait(false);
-    [[maybe_unused]] const gba::core::CoreSchedulerFetchStepResult
-        intr_wait_timed_b = intr_wait_scheduler.step_from_pc();
-    expect(intr_wait_scheduler.scheduler_cycles() == intr_wait_timed_a_cycles &&
-               ppu.frame_cycle() == intr_wait_timed_a_frame_cycle,
-           "edge-crossing IntrWait is deterministic across reseeds");
-
-    // Exactness (self-calibrating): the control run charges fetch+return
-    // device cycles, ending its frame clock at edge-30+F+R; the timed run
-    // ends at edge+R. That exposes F, and the total-cycle difference must
-    // equal exactly the 30-F spin to the edge — any batching overshoot
-    // would inflate it beyond 30-F.
-    const std::uint32_t return_device_cycles =
-        intr_wait_timed_a_frame_cycle - kVblankEdge;
-    const std::uint32_t fetch_device_cycles =
-        intr_wait_control_frame_after - (kVblankEdge - 30U) - return_device_cycles;
-    expect(intr_wait_timed_a_cycles - intr_wait_control_cycles ==
-               static_cast<std::uint64_t>(fetch_device_cycles <= 30U
-                                              ? 30U - fetch_device_cycles
-                                              : 0U),
-           "edge-crossing IntrWait wake is cycle-exact under batched "
-           "device advancement");
-
-    cpu.reset();
-    memory.reset();
-    timers.reset();
-    ppu.reset();
-    apu.reset();
-    dma.reset();
-    interrupts.reset();
-    intr_wait_scheduler.load_state(gba::core::CoreSchedulerState{});
+    const auto a = run(30);
+    expect(run(45) == a + 15 && run(30) == a, "VBlank wake tracks the exact edge deterministically");
   }
 
   {

@@ -104,6 +104,8 @@ struct HleIrqFrame {
 struct HleWorkFrame {
   std::uint64_t remaining_cycles = 0;
   std::uint32_t owner_irq_depth = 0;
+  std::optional<std::uint16_t> interrupt_mask = std::nullopt;
+  bool restore_irq_disable = false;
 };
 
 struct CoreSchedulerState {
@@ -280,6 +282,7 @@ class CoreScheduler {
   [[nodiscard]] std::uint64_t hle_memory_cycles(std::uint32_t address,
                                                AccessWidth width, bool load) const;
   [[nodiscard]] std::uint32_t hle_irq_depth() const;
+  void finish_interrupt_wait_after_irq();
   void queue_hle_work(std::uint64_t cycles);
   [[nodiscard]] std::optional<CoreSchedulerStepResult> advance_hle_work();
   [[nodiscard]] std::optional<CoreSchedulerFetchStepResult> step_hle_work_from_pc();

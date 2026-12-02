@@ -39,6 +39,7 @@ struct BiosSwiResult {
 struct BiosHleConstants {
   static constexpr std::uint32_t kIrqVectorAddress = 0x00000018U;
   static constexpr std::uint32_t kSoftwareInterruptVectorAddress = 0x00000008U;
+  static constexpr std::uint32_t kInterruptCheckFlags = 0x03007FF8U;
   static constexpr std::uint32_t kUserIrqHandlerPointer = 0x03007FFCU;
   static constexpr std::uint32_t kIrqReturnSentinelPc = 0x0FFFFF00U;
 

@@ -121,9 +121,45 @@ void window_latch_test() {
   expect(target->ppu().scanline_render_control().vertical_window_mask == 2,
          "v6 derives a window that stayed open across frame wrap");
 }
+void interrupt_wait_snapshot_test() {
+  using namespace gba::core;
+  auto source = std::make_unique<CoreSession>();
+  auto restored = std::make_unique<CoreSession>();
+  source->configure_for_game_boot();
+  constexpr auto code = 0x03001000U;
+  expect(source->memory().write32(code, 0xEF040000), "seed ARM IntrWait");
+  expect(source->cpu().set_cpsr(0x9F), "start with IRQs masked");
+  source->cpu().set_register(15, code);
+  source->cpu().set_register(1, 0x80);
+  expect(source->step().instruction == 0xEF040000, "enter real fetched wait");
+  const auto payload = SaveStateCodec::encode(*source);
+  expect(SaveStateCodec::decode_into(*restored, payload).status == SaveStateDecodeStatus::ok,
+         "restore pending BIOS wait");
+  auto work = restored->scheduler().save_state().hle_work_frames;
+  expect(work.size() == 1 && work.back().interrupt_mask == 0x80 && work.back().restore_irq_disable,
+         "restore the wait mask and interrupted CPSR.I");
+  for (int i = 0; i < 3; ++i) {
+    const auto step = source->step();
+    expect(step.step && !step.instruction && !step.fetch_failed,
+           "disabled IRQ source yields a host frame without fetching from the caller");
+    expect(restored->step().step.has_value() && restored->state_hash() == source->state_hash(),
+           "an indefinitely waiting snapshot remains deterministic");
+  }
+  // A v7 encoder wrote only the count, remaining cycles and owner depth.
+  auto scheduler = source->scheduler().save_state();
+  scheduler.hle_work_frames = {{37, 0}};
+  source->scheduler().load_state(scheduler);
+  auto v7 = SaveStateCodec::encode(*source);
+  v7[4] = 7;
+  v7.erase(v7.end() - 2);
+  expect(SaveStateCodec::decode_into(*restored, v7).status == SaveStateDecodeStatus::ok &&
+             restored->state_hash() == source->state_hash(),
+         "v7 active decompression resumes with no interrupt wait");
+}
 }  // namespace
 
 int main() {
+  interrupt_wait_snapshot_test();
   wave_integrity_test();
   window_latch_test();
   using gba::core::Arm7tdmi;

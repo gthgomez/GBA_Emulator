@@ -72,8 +72,10 @@ void snapshot_and_raw_api_test() {
   expect(arm.cpu_step.elapsed_cycles > 0 && session->cpu().register_value(15) == pc,
          "raw ARM stepping consumes work without executing supplied instruction");
   auto corrupt = encoded;
-  // Footer: count(4), remaining cycles(8), owner depth(4).
-  corrupt[corrupt.size() - 12] ^= 1;
+  // Trailer after remaining cycles: owner depth (4), wait-present (1), window latch (1).
+  const auto cycle_offset = encoded.size() - 14;
+  const auto owner_offset = cycle_offset + 8;
+  corrupt[cycle_offset] ^= 1;
   const auto original = restored->state_hash();
   expect(SaveStateCodec::decode_into(*restored, corrupt).status ==
              SaveStateDecodeStatus::state_hash_mismatch,
@@ -81,8 +83,8 @@ void snapshot_and_raw_api_test() {
   expect(restored->state_hash() == original, "integrity failure preserves target");
   for (const bool invalid_owner : {false, true}) {
     corrupt = encoded;
-    if (invalid_owner) corrupt[corrupt.size() - 4] = 1;
-    else for (std::size_t i = corrupt.size() - 12; i < corrupt.size() - 4; ++i) corrupt[i] = 0;
+    if (invalid_owner) corrupt[owner_offset] = 1;
+    else for (std::size_t i = cycle_offset; i < owner_offset; ++i) corrupt[i] = 0;
     const auto result = SaveStateCodec::decode_into(*restored, corrupt);
     expect(result.status != SaveStateDecodeStatus::ok, "invalid work frame rejected");
     expect(restored->state_hash() == original, "structural rejection preserves target");

@@ -1508,6 +1508,11 @@ std::uint64_t CoreScheduler::state_hash_impl(bool legacy_irq_registers) const {
     for (const auto& frame : hle_work_frames_) {
       hasher.add_u64(frame.remaining_cycles);
       hasher.add_u32(frame.owner_irq_depth);
+      if (frame.interrupt_mask) {
+        hasher.add_u32(0x57414954U);
+        hasher.add_u16(*frame.interrupt_mask);
+        hasher.add_bool(frame.restore_irq_disable);
+      }
     }
   }
   return hasher.value();
@@ -1740,7 +1745,6 @@ bool CoreScheduler::service_pending_irq(bool from_data_access,
       if (!hle_irq_return_lr_.has_value()) {
         hle_irq_return_lr_ = irq_link;
       }
-      (void)memory_.write32(0x03007FF8U, irq_link);
     }
   }
   if (serviced && hle_irq_post_return_latency_armed_) {
@@ -2467,6 +2471,18 @@ void CoreScheduler::queue_hle_work(std::uint64_t cycles) {
   if (cycles != 0) hle_work_frames_.push_back({cycles, hle_irq_depth()});
 }
 
+void CoreScheduler::finish_interrupt_wait_after_irq() {
+  if (hle_work_frames_.empty()) return;
+  auto& frame = hle_work_frames_.back();
+  if (!frame.interrupt_mask || frame.owner_irq_depth != hle_irq_depth()) return;
+  const auto flags = memory_.read16(BiosHleConstants::kInterruptCheckFlags).value();
+  if ((flags & *frame.interrupt_mask) == 0) return;
+  (void)memory_.write16(BiosHleConstants::kInterruptCheckFlags, flags & ~*frame.interrupt_mask);
+  if (frame.restore_irq_disable) (void)cpu_.set_cpsr(cpu_.cpsr() | 0x80U);
+  frame.interrupt_mask.reset();
+  frame.restore_irq_disable = false;
+}
+
 std::optional<CoreSchedulerStepResult> CoreScheduler::advance_hle_work() {
   if (hle_work_frames_.empty() ||
       hle_work_frames_.back().owner_irq_depth != hle_irq_depth()) {
@@ -2501,6 +2517,29 @@ std::optional<CoreSchedulerStepResult> CoreScheduler::advance_hle_work() {
       reset_auto_irq_latency();
       return result(0, true);
     }
+  }
+
+  if (hle_work_frames_.back().interrupt_mask) {
+    // Only the guest IRQ handler can acknowledge a BIOS wait. Yield on an
+    // interrupt or host frame, even if the cartridge never enables its source.
+    if (service_pending_irq()) {
+      reset_auto_irq_latency();
+      return result(0, true);
+    }
+    std::uint32_t idle_cycles = 0;
+    do {
+      auto cycles = std::min(intr_wait_batch_cycles(interrupts_.interrupt_enable()),
+          static_cast<std::uint32_t>(PpuTiming::kCyclesPerFrame -
+                                     scheduler_cycles_ % PpuTiming::kCyclesPerFrame));
+      merge_device_ticks(devices, advance_devices(cycles));
+      idle_cycles += cycles;
+      // The CPU was halted. No in-flight instruction delays IRQ acceptance.
+      if (service_pending_irq()) {
+        reset_auto_irq_latency();
+        return result(idle_cycles, true);
+      }
+    } while (scheduler_cycles_ / PpuTiming::kCyclesPerFrame == frame_before_dma);
+    return result(idle_cycles, false);
   }
 
   const auto frame_remaining = static_cast<std::uint32_t>(
@@ -2609,7 +2648,6 @@ std::optional<CoreSchedulerStepResult> CoreScheduler::dispatch_hle_irq_vector(
       timers_.prescaler_divisor(0) > 1U;
   if (irq_link != BiosHleConstants::kIrqReturnSentinelPc) {
     hle_irq_return_lr_ = irq_link;
-    if (!nested) (void)memory_.write32(0x03007FF8U, irq_link);
   }
   std::array<std::uint32_t, 13> saved_registers{};
   for (std::uint8_t reg = 0; reg < saved_registers.size(); ++reg) {
@@ -2633,13 +2671,7 @@ std::optional<CoreSchedulerStepResult> CoreScheduler::dispatch_hle_irq_return(
   }
 
   if (!hle_irq_return_lr_.has_value()) {
-    const std::optional<std::uint32_t> fallback_lr = memory_.read32(0x03007FF8U);
-    if (fallback_lr.has_value() && fallback_lr.value() != 0U &&
-        fallback_lr.value() != BiosHleConstants::kIrqReturnSentinelPc) {
-      hle_irq_return_lr_ = fallback_lr.value();
-    } else {
-      return std::nullopt;
-    }
+    return std::nullopt;
   }
 
   const std::uint32_t saved_return_lr = hle_irq_return_lr_.value();
@@ -2675,6 +2707,7 @@ std::optional<CoreSchedulerStepResult> CoreScheduler::dispatch_hle_irq_return(
     hle_irq_long_timer_chained_return_pending_ = frame.long_timer_return_pending;
     hle_irq_slow_timer0_return_pending_ = frame.slow_timer0_return_pending;
   }
+  finish_interrupt_wait_after_irq();
   const ArmStepResult cpu_step{status, return_cycles, cpu_.elapsed_cycles(), false,
                                false};
   const CoreDeviceTickResult devices =
@@ -2772,17 +2805,27 @@ ArmStepResult CoreScheduler::execute_hle_swi(BiosSwiCall call,
       // injecting cadence jitter into misc-edge "H-blank bit start".
       return executed(BiosHleConstants::kHblankHaltReturnCycles);
     }
-    case 0x04: {
+    case 0x04:
+    case 0x05: {
+      const bool vblank = call.service == 0x05;
+      if (vblank) {
+        cpu_.set_register(0, 1);
+        cpu_.set_register(1, 1);
+      }
+      const auto mask = static_cast<std::uint16_t>(cpu_.register_value(1));
+      const auto flags = memory_.read16(BiosHleConstants::kInterruptCheckFlags).value();
       const bool discard = cpu_.register_value(0) != 0;
-      const std::uint16_t mask = static_cast<std::uint16_t>(cpu_.register_value(1));
-      return wait_for_interrupt_mask(mask, discard)
-                 ? executed(BiosHleConstants::kIntrWaitReturnCycles)
-                 : unsupported();
+      const auto return_cycles = vblank ? BiosHleConstants::kVBlankIntrWaitReturnCycles
+                                        : BiosHleConstants::kIntrWaitReturnCycles;
+      interrupts_.set_master_enabled(true);
+      if (flags & mask) {
+        (void)memory_.write16(BiosHleConstants::kInterruptCheckFlags, flags & ~mask);
+        if (!discard) return executed(return_cycles);
+      }
+      hle_work_frames_.push_back({return_cycles, hle_irq_depth(), mask, cpu_.irq_disabled()});
+      (void)cpu_.set_cpsr(cpu_.cpsr() & ~0x80U);
+      return executed();
     }
-    case 0x05:
-      return wait_for_interrupt_mask(0x0001U, true)
-                 ? executed(BiosHleConstants::kVBlankIntrWaitReturnCycles)
-                 : unsupported();
     case 0x06:
     case 0x07: {
       const std::int32_t numerator =

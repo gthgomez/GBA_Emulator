@@ -47,10 +47,11 @@ struct SaveStateDecodeResult {
 //   6  : adds pending HLE work and its owning IRQ depth. Versions 3-5 readable.
 //   7  : stores the vertical window latch. Versions 3-6 verify their original
 //        hashes before deriving the latch from the saved window registers.
+//   8  : records pending IntrWait masks at each suspended IRQ depth.
 class SaveStateCodec {
  public:
   static constexpr std::uint32_t kMagic = 0x53534247;  // GBSS, little-endian.
-  static constexpr std::uint32_t kVersion = 7;
+  static constexpr std::uint32_t kVersion = 8;
 
   [[nodiscard]] static std::vector<std::uint8_t> encode(const CoreSession& session);
   [[nodiscard]] static SaveStateDecodeResult decode_into(
