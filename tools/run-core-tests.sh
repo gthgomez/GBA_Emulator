@@ -175,6 +175,7 @@ needs_compile() {
 
 total=${#core_tests[@]}
 index=0
+failed_tests=()
 compile_ms=0
 run_ms=0
 overall_start=$(now_ns)
@@ -218,9 +219,14 @@ for entry in "${core_tests[@]}"; do
         if [[ $rc -ne 0 ]]; then
             echo ""
             echo "run-core-tests: FAIL (g++ $name exited with $rc)"
-            exit "$rc"
+            failed_tests+=("$name")
+            continue
         fi
-        write_manifest "$exe.sources" "$compile_tag" "${rel_sources[@]}"
+        if ! write_manifest "$exe.sources" "$compile_tag" "${rel_sources[@]}"; then
+            echo "run-core-tests: FAIL (could not record sources for $name)"
+            failed_tests+=("$name")
+            continue
+        fi
     else
         echo "[$index/$total] compile $name (up-to-date, skip)"
     fi
@@ -234,12 +240,17 @@ for entry in "${core_tests[@]}"; do
     if [[ $rc -ne 0 ]]; then
         echo ""
         echo "run-core-tests: FAIL ($name exited with $rc)"
-        exit "$rc"
+        failed_tests+=("$name")
     fi
 done
 
 overall_end=$(now_ns)
 overall_ms=$(( (overall_end - overall_start) / 1000000 ))
+
+if (( ${#failed_tests[@]} )); then
+    echo "run-core-tests: FAIL (${#failed_tests[@]}/$total verifiers failed: ${failed_tests[*]})"
+    exit 1
+fi
 
 echo ""
 echo "run-core-tests: PASS ($total tests, compile $(fmt_seconds "$compile_ms"), run $(fmt_seconds "$run_ms"), total $(fmt_seconds "$overall_ms"))"

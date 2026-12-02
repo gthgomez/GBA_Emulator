@@ -202,9 +202,9 @@ int main() {
          "Halt suspends the CPU before the enabled peripheral edge");
   const auto wake = hblank_halt_before->step();
   expect(wake.step && wake.step->irq_serviced && !wake.instruction &&
-             hblank_halt_before->ppu().line_cycle() == PpuTiming::kHblankFlagCycles &&
+             hblank_halt_before->ppu().line_cycle() == PpuTiming::kHblankFlagCycles + 1 &&
              hblank_halt_before->cpu().register_value(Arm7tdmi::kPc) == 0x18,
-         "HBlank wakes Halt at the documented DISPSTAT edge and vectors without a guest fetch");
+         "Halt wakes one cycle after the HBlank request and vectors without a guest fetch");
   expect(!halt_traces.empty() && halt_traces.front().find("HALT entry") == 0,
          "debug trace sink receives Halt entry diagnostics");
 
@@ -224,7 +224,11 @@ int main() {
   hblank_halt_pending->interrupts().request(InterruptSource::hblank);
   const gba::core::CoreSchedulerFetchStepResult hblank_halt_pending_step =
       hblank_halt_pending->step();
-  expect(hblank_halt_pending_step.step && hblank_halt_pending_step.step->irq_serviced &&
+  expect(hblank_halt_pending_step.step && hblank_halt_pending->scheduler().halted(),
+         "an already pending interrupt still goes through the Halt wake transition");
+  const auto pending_wake = hblank_halt_pending->step();
+  expect(pending_wake.step && pending_wake.step->irq_serviced && !pending_wake.instruction &&
+             pending_wake.step->cpu_step.elapsed_cycles == 1 &&
              !hblank_halt_pending->scheduler().halted() &&
              hblank_halt_pending->cpu().register_value(Arm7tdmi::kPc) == 0x18 &&
              hblank_halt_pending->ppu().line_cycle() < PpuTiming::kHblankFlagCycles,
@@ -246,6 +250,27 @@ int main() {
   expect(idle.step && !idle.step->irq_serviced && !masked_halt->scheduler().halted() &&
              masked_halt->cpu().register_value(Arm7tdmi::kPc) == frozen_pc,
          "IME masks exception entry independently from halt wakeup");
+
+  // A masked VBlank request separates raw wake time from guest IRQ handling.
+  constexpr std::uint32_t halt_caller = 0x03000000;
+  expect(masked_halt->memory().write32(halt_caller, 0xEF020000U),
+         "seed an ARM Halt SWI in IWRAM");
+  expect(masked_halt->memory().write32(halt_caller + 4, kAddR0R0Imm1),
+         "seed the first instruction after Halt");
+  masked_halt->cpu().set_register(Arm7tdmi::kPc, halt_caller);
+  masked_halt->interrupts().write_interrupt_flags(1);
+  expect(masked_halt->step().instruction == 0xEF020000U &&
+             masked_halt->scheduler().halted(), "BIOS Halt suspends the caller");
+  masked_halt->interrupts().request(InterruptSource::vblank);
+  const auto request_cycle = masked_halt->scheduler().scheduler_cycles();
+  const auto masked_wake = masked_halt->step();
+  expect(masked_wake.step && !masked_wake.step->irq_serviced && !masked_wake.instruction &&
+             masked_wake.step->cpu_step.elapsed_cycles == 1 &&
+             masked_halt->scheduler().scheduler_cycles() == request_cycle + 1 &&
+             masked_halt->cpu().register_value(Arm7tdmi::kPc) == halt_caller + 4,
+         "an IME-masked wake advances one device cycle before fetching the caller");
+  expect(masked_halt->step().instruction == kAddR0R0Imm1,
+         "post-Halt guest instruction executes once the BIOS has returned");
 
   auto div_hle = std::make_unique<CoreSession>();
   div_hle->bios().set_mode(BiosExecutionMode::hle);

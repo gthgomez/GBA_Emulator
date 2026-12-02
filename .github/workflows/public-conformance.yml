@@ -38,7 +38,17 @@ jobs:
           docker run --rm --network none -v "$output:/work" -w /work \
             devkitpro/devkitarm@sha256:4debd5b33cf4361a557b6bf3be5ff823804868125ce1429912f1a4e773e7ac5d \
             make -j2
-          sha256sum "$output/suite.gba"
+          (cd "$output" && sha256sum suite.gba suite.elf | tee SHA256SUMS)
+      - name: Preserve the pinned public fixture and its matching symbols
+        uses: actions/upload-artifact@v7
+        with:
+          name: mgba-suite-aac98dc-${{ github.run_id }}
+          if-no-files-found: error
+          path: |
+            build/test-suite-build/mgba-suite/suite.gba
+            build/test-suite-build/mgba-suite/suite.elf
+            build/test-suite-build/mgba-suite/LICENSE
+            build/test-suite-build/mgba-suite/SHA256SUMS
       - name: Numeric hardware suites
         shell: pwsh
         run: ./tools/run-mgba-suite.ps1 -Suite all -TraceFirstFailure -FailOnRed

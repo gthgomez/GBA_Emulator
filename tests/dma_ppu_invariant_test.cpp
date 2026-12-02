@@ -391,9 +391,10 @@ int main() {
   }
 
   // ==================================================================
-  // Test 6 — DMA crosses HBlank boundary (cycle 960)
+  constexpr auto cycles_to_hblank = PpuTiming::kHblankFlagCycles - 955U;
+  // Test 6 — DMA crosses the HBlank flag and transfer edge
   //
-  // Start DMA just before HBlank (cycle 955). DMA bus_cycles should
+  // Arm DMA near the end of HDraw. DMA bus_cycles should
   // advance PPU past the HBlank transition. Verify PPU state reflects
   // the crossing.
   // ==================================================================
@@ -413,29 +414,29 @@ int main() {
     session->cpu().set_register(Arm7tdmi::kPc, 0x08000000U);
     expect(session->cpu().set_cpsr(0x00000030U), "Thumb user mode");
 
-    // Set up HBlank DMA with enough transfers to cross cycle 960
+    // Arm one HBlank transfer.
     expect(session->memory().write16(0x02000000U, 0xCAFEU), "HBlank-cross DMA seed");
     session->dma().write_source(0, 0x02000000U);
     session->dma().write_destination(0, 0x03000000U);
     session->dma().write_word_count(0, 1);
     session->dma().write_control(0, 0xA000U);  // HBlank, enable
 
-    // Advance to just before HBlank (cycle 955)
+    // Start before visible drawing completes.
     (void)session->scheduler().advance_devices(955);
     expect(!session->ppu().hblank(), "PPU not in HBlank at cycle 955");
 
-    // Fire HBlank by advancing 5 more cycles
+    // Advance to the HBlank transfer edge.
     const CoreDeviceTickResult hblank_tick =
-        session->scheduler().advance_devices(49);
+        session->scheduler().advance_devices(cycles_to_hblank);
 
     // DMA should have fired
     expect(hblank_tick.triggered_dma.channels_executed == 1,
            "HBlank DMA fires at HBlank boundary");
 
-    // PPU should have advanced past HBlank entry (cycle 960)
+    // PPU should have advanced past HBlank entry.
     // The DMA bus_cycles advance the PPU further
-    expect(session->ppu().line_cycle() >= 960,
-           "PPU crossed HBlank boundary (cycle >= 960)");
+    expect(session->ppu().line_cycle() >= PpuTiming::kHblankFlagCycles,
+           "PPU crossed the HBlank flag edge");
   }
 
   // ==================================================================
@@ -467,14 +468,14 @@ int main() {
     session->dma().write_word_count(0, 256);  // 256 units = large DMA
     session->dma().write_control(0, 0xA000U);  // HBlank, enable
 
-    // Advance to just before HBlank (cycle 955)
+    // Start before visible drawing completes.
     (void)session->scheduler().advance_devices(955);
     const std::uint16_t line_before_hblank = session->ppu().vcount();
     expect(line_before_hblank == 0, "PPU on line 0 before HBlank");
 
-    // Fire HBlank (5 cycles to reach cycle 960)
+    // Advance to the HBlank transfer edge.
     const CoreDeviceTickResult rollover_tick =
-        session->scheduler().advance_devices(49);
+        session->scheduler().advance_devices(cycles_to_hblank);
 
     // DMA should have fired with enough bus_cycles to cross line boundary
     const std::uint16_t line_after_dma = session->ppu().vcount();
@@ -489,12 +490,12 @@ int main() {
            "HBlank DMA fires at HBlank boundary");
 
     // Precondition made explicit: this DMA's transfer must outlast one HBlank
-    // window (kCyclesPerLine - kVisibleCycles = 272); otherwise the
+    // window (kCyclesPerLine - kHblankFlagCycles); otherwise the
     // line-crossing scenario cannot occur at all. Gating the headline
     // assertion behind a runtime `if` let it silently skip in that case;
     // both checks are now unconditional so an undersized fixture fails loudly.
     const std::uint32_t hblank_duration =
-        PpuTiming::kCyclesPerLine - PpuTiming::kVisibleCycles;
+        PpuTiming::kCyclesPerLine - PpuTiming::kHblankFlagCycles;
     expect(rollover_tick.triggered_dma.bus_cycles > hblank_duration,
            "Test 7 precondition: DMA bus_cycles exceed HBlank window");
     expect(line_after_dma > 0,
@@ -546,9 +547,9 @@ int main() {
     session->dma().write_word_count(0, 512);  // 512 units = very large DMA
     session->dma().write_control(0, 0xA000U);  // HBlank, enable
 
-    // Fire HBlank (5 cycles to reach cycle 960)
+    // Advance to the HBlank transfer edge.
     const CoreDeviceTickResult vblank_cross_tick =
-        session->scheduler().advance_devices(49);
+        session->scheduler().advance_devices(cycles_to_hblank);
 
     // DMA should have fired
     expect(vblank_cross_tick.triggered_dma.channels_executed >= 1,
@@ -635,7 +636,7 @@ int main() {
     const std::uint16_t timer_before_nested =
         session->timers().counter(0);
     const CoreDeviceTickResult nested_tick =
-        session->scheduler().advance_devices(49);
+        session->scheduler().advance_devices(cycles_to_hblank);
 
     // HBlank DMA should have fired
     expect(nested_tick.triggered_dma.channels_executed >= 1,
@@ -663,7 +664,7 @@ int main() {
     // CPU interval (5 cycles) plus every drained DMA cycle, modulo 16-bit wrap.
     const std::uint16_t timer_after_nested = session->timers().counter(0);
     const std::uint32_t timer_delta =
-        49U + nested_tick.triggered_dma.bus_cycles;
+        cycles_to_hblank + nested_tick.triggered_dma.bus_cycles;
     const std::uint16_t expected_timer_after = static_cast<std::uint16_t>(
         static_cast<std::uint32_t>(timer_before_nested) + timer_delta);
 
@@ -722,7 +723,7 @@ int main() {
 
     // Fire HBlank
     const CoreDeviceTickResult timer_dma_tick =
-        session->scheduler().advance_devices(49);
+        session->scheduler().advance_devices(cycles_to_hblank);
 
     // DMA should have fired
     expect(timer_dma_tick.triggered_dma.channels_executed >= 1,
@@ -744,7 +745,7 @@ int main() {
       const std::uint16_t timer_reload = session->timers().reload(0);
       const std::uint32_t timer_period = 65536U - timer_reload;
       const std::uint32_t window_ticks =
-          49U + timer_dma_tick.triggered_dma.bus_cycles;
+          cycles_to_hblank + timer_dma_tick.triggered_dma.bus_cycles;
       const std::uint32_t ticks_to_first_overflow =
           65536U - static_cast<std::uint32_t>(timer_before);
       std::uint16_t expected_timer_after;
@@ -810,7 +811,7 @@ int main() {
 
     // Fire HBlank
     const CoreDeviceTickResult sync_tick =
-        session->scheduler().advance_devices(49);
+        session->scheduler().advance_devices(cycles_to_hblank);
 
     // Verify synchronization
     const std::uint64_t final_sched = session->scheduler().scheduler_cycles();
@@ -822,7 +823,7 @@ int main() {
            "Scheduler and timer clocks synchronized after DMA");
 
     // PPU should have advanced past HBlank entry
-    expect(session->ppu().line_cycle() >= 960 || session->ppu().vcount() > 0,
+    expect(session->ppu().line_cycle() >= PpuTiming::kHblankFlagCycles || session->ppu().vcount() > 0,
            "PPU advanced through DMA cycles");
 
     std::cout << "  Clock sync: scheduler=" << sched_lo

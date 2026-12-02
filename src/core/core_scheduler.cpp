@@ -1541,9 +1541,17 @@ void CoreScheduler::halt_until_interrupt() {
 }
 
 bool CoreScheduler::wake_from_halt_if_irq_pending() {
+  CoreDeviceTickResult devices{};
+  return wake_from_halt_if_irq_pending(devices);
+}
+
+bool CoreScheduler::wake_from_halt_if_irq_pending(CoreDeviceTickResult& devices) {
   if (!halted_ || interrupts_.pending_mask() == 0) {
     return false;
   }
+  // Wake takes one bus cycle after IE & IF becomes nonzero. Device clocks
+  // keep running even when IME or the CPU I bit prevents exception entry.
+  merge_device_ticks(devices, advance_devices(1));
   halted_ = false;
   return true;
 }
@@ -1667,18 +1675,21 @@ CoreDeviceTickResult CoreScheduler::advance_devices(std::uint32_t cycles) {
     const bool immediate_dma_became_ready =
         !dma_interval && dma_.immediate_pending() &&
         dma_.advance_immediate_start_delay(interval);
-    if (immediate_dma_became_ready && allow_new_dma) {
-      accumulate_dma(run_ready_immediate_dma(), true);
-    }
     // Most instruction intervals cannot trigger DMA. Keep their path free of
     // event-queue accounting while still ticking every device above/below.
-    if (ppu_events.hblank_entries != 0 || ppu_events.vblank_entries != 0 ||
+    if (immediate_dma_became_ready ||
+        ppu_events.hblank_entries != 0 || ppu_events.vblank_entries != 0 ||
         timer0_delta != 0 || timer1_delta != 0) {
       // Bound pathological self-sustaining DMA chains. Transfers already run
       // retain their charged time; after the guard, only new triggers are held.
       allow_new_dma = !dma_interval || dma_chain_generated < dma_chain_budget;
       const std::uint32_t dma_cycles_before = total_dma_result.bus_cycles;
       if (allow_new_dma) {
+        // A newly admitted immediate transfer can span many scanlines.
+        // Include it in the parent transfer time used to admit HBlank DMA.
+        if (immediate_dma_became_ready) {
+          accumulate_dma(run_ready_immediate_dma(), true);
+        }
         for (std::uint16_t event = 0; event < ppu_events.hblank_entries; ++event) {
           accumulate_dma(dma_.run_trigger(DmaTrigger::hblank, memory_, interrupts_,
                                           waitcnt_));
@@ -1781,8 +1792,10 @@ DmaRunResult CoreScheduler::run_ready_immediate_dma() {
 
 bool CoreScheduler::service_pending_irq(bool from_data_access,
                                         bool from_spaced_timer_io_access) {
+  // A ready IRQ at the Halt instruction must use the same wake transition
+  // as an IRQ that arrives while the CPU is sleeping.
+  if (halted_) return false;
   const bool serviced = interrupts_.service_pending_irq(cpu_);
-  if (serviced) halted_ = false;
   if (serviced && bios_hle_enabled()) {
     const std::uint32_t irq_link = cpu_.register_value(Arm7tdmi::kLinkRegister);
     if (irq_link != BiosHleConstants::kIrqReturnSentinelPc) {
@@ -2569,7 +2582,7 @@ std::optional<CoreSchedulerStepResult> CoreScheduler::advance_hle_work() {
   }
   if (halted_) {
     std::uint32_t idle = 0;
-    while (!wake_from_halt_if_irq_pending()) {
+    while (!wake_from_halt_if_irq_pending(devices)) {
       const auto remaining = PpuTiming::kCyclesPerFrame - scheduler_cycles_ % PpuTiming::kCyclesPerFrame;
       const auto cycles = std::min(intr_wait_batch_cycles(interrupts_.interrupt_enable()),
                                    static_cast<std::uint32_t>(remaining));
@@ -2579,7 +2592,7 @@ std::optional<CoreSchedulerStepResult> CoreScheduler::advance_hle_work() {
     }
     const bool irq = service_pending_irq();
     if (irq) reset_auto_irq_latency();
-    return result(idle, irq);
+    return result(idle + 1, irq);
   }
   if (interrupts_.irq_line_active() && !cpu_.irq_disabled()) {
     update_auto_irq_latency(0);

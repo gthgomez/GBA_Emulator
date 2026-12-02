@@ -285,6 +285,7 @@ class CoreScheduler {
                                                AccessWidth width, bool load) const;
   [[nodiscard]] std::uint32_t hle_irq_depth() const;
   void finish_interrupt_wait_after_irq();
+  [[nodiscard]] bool wake_from_halt_if_irq_pending(CoreDeviceTickResult& devices);
   void queue_hle_work(std::uint64_t cycles);
   [[nodiscard]] std::optional<CoreSchedulerStepResult> advance_hle_work();
   [[nodiscard]] std::optional<CoreSchedulerFetchStepResult> step_hle_work_from_pc();

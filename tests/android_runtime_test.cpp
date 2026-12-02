@@ -39,6 +39,13 @@ void test_hblank_scroll_rendering(bool long_transfer) {
                           static_cast<std::uint16_t>(line + 1U)),
            "raster seeds per-line scroll table");
   }
+  // BG0 was enabled at line zero. Its output becomes visible two lines
+  // later. Arm the scroll DMA for the next frame, with BG0 already active.
+  const auto startup = runtime.step_frame(500'000);
+  expect(startup.frame_complete && startup.rendered_scanlines == PpuTiming::kVisibleLines,
+         "raster publishes the frame containing the BG0 enable");
+  expect(runtime.pixel(0, 0) == 0 && runtime.pixel(0, 1) == 0 && runtime.pixel(0, 2) == 1,
+         "BG0 enable reaches the display on the third scanline");
   auto& dma = runtime.session().dma();
   dma.write_source(0, 0x02000000U);
   dma.write_destination(0, 0x04000010U);
