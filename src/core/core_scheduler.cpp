@@ -3099,16 +3099,15 @@ std::uint32_t CoreScheduler::intr_wait_batch_cycles(std::uint16_t mask) const {
   std::uint32_t immediate = kIntrWaitCoarseBatchCycles;
   // Even a transfer with DMA IRQ disabled can hold the bus over a watched
   // timer or serial interrupt. Stop the idle interval at its start so the
-  // CPU can check IE & IF immediately after bus ownership returns.
-  if (mask != 0) {
-    for (std::size_t channel = 0; channel < DmaController::kChannelCount; ++channel) {
-      if (!dma_.enabled(channel)) continue;
-      switch (dma_.start_timing(channel)) {
-        case DmaStartTiming::hblank: dma_edges |= 0x0002; break;
-        case DmaStartTiming::vblank: dma_edges |= 0x0001; break;
-        case DmaStartTiming::immediate: immediate = dma_.cycles_until_immediate_ready(); break;
-        case DmaStartTiming::special: timer_mask |= 0x0018; break;  // FIFO A/B timers.
-      }
+  // CPU can check IE & IF immediately after bus ownership returns. DMA
+  // can itself write IE, including when every source was initially masked.
+  for (std::size_t channel = 0; channel < DmaController::kChannelCount; ++channel) {
+    if (!dma_.enabled(channel)) continue;
+    switch (dma_.start_timing(channel)) {
+      case DmaStartTiming::hblank: dma_edges |= 0x0002; break;
+      case DmaStartTiming::vblank: dma_edges |= 0x0001; break;
+      case DmaStartTiming::immediate: immediate = dma_.cycles_until_immediate_ready(); break;
+      case DmaStartTiming::special: timer_mask |= 0x0018; break;  // FIFO A/B timers.
     }
   }
   return std::clamp(std::min({intr_wait_ppu_horizon_cycles(mask, dma_edges),

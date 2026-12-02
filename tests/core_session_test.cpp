@@ -309,6 +309,25 @@ int main() {
                    start + 5 + wake.step->devices.triggered_dma.bus_cycles + 1,
            "Halt returns the unused polling interval after an IRQ during unrelated DMA");
   }
+  {
+    auto dma_enables_irq = std::make_unique<CoreSession>();
+    dma_enables_irq->configure_for_game_boot();
+    dma_enables_irq->interrupts().write_interrupt_enable(0);
+    dma_enables_irq->interrupts().request(InterruptSource::timer0);
+    expect(dma_enables_irq->memory().write16(0x02000000, 1U << static_cast<unsigned>(InterruptSource::timer0)),
+           "seed the IE value written by DMA");
+    dma_enables_irq->dma().write_source(0, 0x02000000);
+    dma_enables_irq->dma().write_destination(0, 0x04000200);  // IE
+    dma_enables_irq->dma().write_word_count(0, 1);
+    dma_enables_irq->dma().write_control(0, 0xA000);
+    (void)dma_enables_irq->scheduler().advance_devices(PpuTiming::kHblankFlagCycles - 5);
+    dma_enables_irq->scheduler().halt_until_interrupt();
+    const auto wake = dma_enables_irq->step();
+    expect(wake.step && wake.step->devices.triggered_dma.units_transferred == 1 &&
+               dma_enables_irq->ppu().line_cycle() ==
+                   PpuTiming::kHblankFlagCycles + wake.step->devices.triggered_dma.bus_cycles + 1,
+           "a DMA write to IE can release Halt with every interrupt initially masked");
+  }
   auto sound_wake = std::make_unique<CoreSession>();
   sound_wake->configure_for_game_boot();
   sound_wake->apu().write_soundcnt_x(0x0080);
