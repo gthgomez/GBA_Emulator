@@ -29,6 +29,7 @@ namespace gba::desktop {
 struct HostOptions {
   std::string rom_path;
   std::string initial_state_path;
+  std::string import_save_path;
   // When empty, cartridge saves live next to the ROM as <rom>.sav.
   std::string save_directory;
   // Applies only to the initial ROM file; other ROMs use automatic detection.
@@ -90,6 +91,7 @@ class DesktopApp {
   // is rejected, so a bad replacement never destroys the current game.
   bool load_rom_from_path(const std::string& path, bool allow_rollback);
   bool load_rom_and_saves();
+  bool import_initial_cartridge_save(gba::core::GamePakSaveType type);
   // Persists the outgoing game's cartridge save, then loads the new ROM.
   bool switch_rom(const std::string& path);
 

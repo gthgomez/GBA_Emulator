@@ -99,14 +99,17 @@ inline std::vector<std::uint8_t> read_checkpoint(const std::string& path) {
 // Stage in a unique directory on the destination filesystem and commit with
 // one rename. An interrupted process can leave staging debris, while the live
 // file always retains a complete payload. No power-loss durability is implied.
+enum class ExistingFile { replace, preserve };
+
 inline bool write_file_atomic(const std::string& path,
-                              const std::vector<std::uint8_t>& bytes) {
+                              const std::vector<std::uint8_t>& bytes,
+                              ExistingFile existing = ExistingFile::replace) {
   namespace fs = std::filesystem;
   std::error_code ec;
   const fs::path target = native_path(path);
   const auto target_status = fs::symlink_status(target, ec);
   if (target_status.type() != fs::file_type::not_found &&
-      (ec || !fs::is_regular_file(target_status))) {
+      (existing == ExistingFile::preserve || ec || !fs::is_regular_file(target_status))) {
     return false;
   }
   const fs::path dir =
@@ -138,7 +141,12 @@ inline bool write_file_atomic(const std::string& path,
   out.close();
   bool written = false;
   if (out) {
-    fs::rename(temp, target, ec);
+    if (existing == ExistingFile::preserve) {
+      // Publish a complete file without overwriting a competing creator.
+      fs::create_hard_link(temp, target, ec);
+    } else {
+      fs::rename(temp, target, ec);
+    }
     written = !ec;
   }
   std::error_code ignored;
@@ -168,15 +176,16 @@ inline std::optional<std::string> backup_file(const std::string& path,
   return std::nullopt;
 }
 
-// Prefix shared by a ROM's cartridge save and save states. Lives next to the
-// ROM by default, or in `save_directory` under the ROM's file name.
+// Adjacent files retain raw-save interoperability. A managed directory binds
+// the slot to the exact ROM bytes and the selected backup hardware.
 inline std::string save_data_prefix(const std::string& rom_path,
-                                    const std::string& save_directory) {
+                                    const std::string& save_directory,
+                                    const std::string& rom_sha256,
+                                    const std::string& save_type) {
   if (save_directory.empty()) {
     return rom_path;
   }
-  return (native_path(save_directory) / native_path(rom_path).filename())
-      .u8string();
+  return (native_path(save_directory) / (rom_sha256 + "." + save_type)).u8string();
 }
 
 inline std::string cartridge_save_path(const std::string& prefix) {

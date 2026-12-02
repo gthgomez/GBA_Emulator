@@ -45,6 +45,8 @@ struct SaveStateDecodeResult {
 //   5  : hashes all bytes of active/outer IRQ registers and wave RAM words.
 //        Layout unchanged; v3/v4 retain their historical integrity calculation.
 //   6  : adds pending HLE work and its owning IRQ depth. Versions 3-5 readable.
+//   7  : stores the vertical window latch. Versions 3-6 verify their original
+//        hashes before deriving the latch from the saved window registers.
 class SaveStateCodec {
  public:
   static constexpr std::uint32_t kMagic = 0x53534247;  // GBSS, little-endian.

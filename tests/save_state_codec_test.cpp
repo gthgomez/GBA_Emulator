@@ -105,6 +105,9 @@ void window_latch_test() {
   damaged.back() ^= 1;
   expect(SaveStateCodec::decode_into(*target, damaged).status == SaveStateDecodeStatus::state_hash_mismatch,
          "window latch corruption is detected before changing the target");
+  damaged.back() = 4;
+  expect(SaveStateCodec::decode_into(*target, damaged).status == SaveStateDecodeStatus::restore_rejected,
+         "reject reserved latch bits before changing the target");
   expect(target->state_hash() == source->state_hash(), "a bad latch leaves the target untouched");
 
   auto old_ppu = source->ppu().save_state();

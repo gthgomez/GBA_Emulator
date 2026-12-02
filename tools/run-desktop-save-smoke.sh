@@ -111,7 +111,9 @@ if [ "$(id -u)" -ne 0 ]; then
     gen sram "$undumpable_rom"
     ro_saves="$labDir/undumpable-saves"
     mkdir -p "$ro_saves"
-    printf 'JUNK!' > "$ro_saves/undumpable.gba.sav"
+    undumpable_hash="$(sha256sum "$undumpable_rom")"
+    undumpable_save="$ro_saves/${undumpable_hash%% *}.sram32k.sav"
+    printf 'JUNK!' > "$undumpable_save"
     chmod 555 "$ro_saves"
     set +e
     run_host --rom "$undumpable_rom" --save-directory "$ro_saves" --quit-after 20 \
@@ -129,11 +131,11 @@ if [ "$(id -u)" -ne 0 ]; then
         cat "$labDir/undumpable.log" >&2
         exit 1
     }
-    if [ "$(cat "$ro_saves/undumpable.gba.sav")" != "JUNK!" ]; then
+    if [ "$(cat "$undumpable_save")" != "JUNK!" ]; then
         echo "run-desktop-save-smoke: FAIL (original rejected save was modified)" >&2
         exit 1
     fi
-    [ ! -e "$ro_saves/undumpable.gba.sav.rejected" ] || {
+    [ ! -e "$undumpable_save.rejected" ] || {
         echo "run-desktop-save-smoke: FAIL (unexpected backup appeared in a read-only directory)" >&2
         exit 1
     }
@@ -145,7 +147,8 @@ sdir_rom="$labDir/savedir.gba"
 gen sram "$sdir_rom"
 sdir="$labDir/custom-saves"
 run_host --rom "$sdir_rom" --save-directory "$sdir" --quit-after 20 >/dev/null 2>&1
-assert_sav "$sdir/savedir.gba.sav" 32768 0x00
+sdir_hash="$(sha256sum "$sdir_rom")"
+assert_sav "$sdir/${sdir_hash%% *}.sram32k.sav" 32768 0x00
 echo "  assert ok: --save-directory created and used"
 
 # 6) A ROM switch must be REFUSED when the outgoing save cannot be flushed;

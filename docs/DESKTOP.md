@@ -94,22 +94,35 @@ so no button stays stuck.
   requires an explicit ROM path. It survives reset and reopening the original
   file; opening another ROM uses that ROM's automatic detection. `none` disables
   cartridge saving. The selection is a launch option, not a persisted preference.
-- Cartridge saves persist to `<rom>.sav` next to the ROM (or in
-  `--save-directory`). The host imports the save at boot, checks for changes
+- Cartridge saves persist to `<rom>.sav` next to the ROM by default. With
+  `--save-directory DIR`, the host uses `<rom-sha256>.<save-type>.sav` in DIR.
+  Renaming a ROM keeps its managed slot, and identically named ROMs with
+  different contents have separate slots. Save states use the same prefix.
+  The host imports the save at boot, checks for changes
   about every five seconds of play, and flushes changes when you quit or
   switch ROMs. Games with no cartridge-backed save never create a `.sav`.
-- Save states are `<rom>.state1` etc. (core `SaveStateCodec` v6 format). Because
+- To bring a flat legacy save or a raw `.sav` from another emulator into an
+  unused slot, run `gba-desktop game.gba --save-directory DIR --import-save old.sav`.
+  Select the save for the exact ROM. Raw files carry no ROM identity. The
+  importer checks the selected backup hardware's length, stages a complete
+  copy, creates it without replacing an existing slot and verifies readback.
+  This import requires a filesystem that supports same-volume hard links.
+  Take a copy of the `.sav` after quitting to export it. Use `--load-state`
+  with the explicit path to open a legacy checkpoint from a flat directory.
+- Save states use `.state1` etc. (core `SaveStateCodec` v7 format). Because
   the codec snapshot is self-contained, the host additionally refuses a state
   that was captured from a different ROM or uses a different save type. Headless
   `--load-state` also checks both identities when `--save-type` is explicit;
   it never reinitializes backup memory over the restored save data.
   Snapshots support every selectable backup capacity, including both Flash128K
-  banks and their protocol state. The decoder still accepts v3–v5 states with
+  banks and their protocol state. The decoder still accepts v3–v6 states with
   their historical hashes, including Flash128K states written before the decoder
   fix. Version 5 added hashes covering every byte of saved IRQ registers and
   wave RAM words; the older formats did not hash their upper bytes. Version 6
-  also preserves pending HLE work and its owning IRQ depth. Older builds cannot
-  read newly written v6 states.
+  also preserves pending HLE work and its owning IRQ depth. Version 7 saves
+  the vertical PPU window latch. Legacy snapshots have only the window edges,
+  which the engine uses to reconstruct the latch. A v7-capable build is
+  required to load newly written snapshots.
 - F5 captures the current machine, then encodes and writes that owned snapshot
   in one background job. A second request reports busy until the first result
   is collected. Completion or failure is reported on stderr. F8 and exit wait
@@ -256,9 +269,9 @@ BIOS files, or private saves are used or committed.
 - Reset-preserves-cartridge-save is implemented in the desktop host, because the
   core `CoreSession::reset()` clears the game pak. Any other host (e.g. Android)
   must apply the same policy to be equivalent.
-- `--save-directory` keys saves on the ROM *file name*, so two different ROMs with
-  the same file name in a shared save directory would share (and overwrite) one
-  `.sav`. Use a distinct directory per title, or the default (save next to ROM).
+- Adjacent raw saves are associated by path. Keep the ROM and its adjacent
+  save together when moving or replacing files. `--save-directory` can bind
+  managed saves to the exact ROM bytes and hardware type.
 - ROMs with conflicting save-family markers (`detect_game_pak_save_type()`
   returns `nullopt`) are treated as having no cartridge save: the host neither
   loads nor writes a `.sav` for them in automatic mode. Resolve conflicting

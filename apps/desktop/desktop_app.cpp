@@ -5,6 +5,7 @@
 
 #include "desktop_persistence.hpp"
 #include "desktop_rom_file.hpp"
+#include "rom_identity.hpp"
 #include "save_state_guard.hpp"
 #include "save_type_selection.hpp"
 #include "stb_image_write.h"
@@ -212,7 +213,9 @@ bool DesktopApp::load_rom_from_path(const std::string& path, bool allow_rollback
               << ") for " << path << "\n";
   }
   stats_.cartridge_save_loaded = false;
-  save_prefix_ = persistence::save_data_prefix(options_.rom_path, options_.save_directory);
+  const auto identity = options_.save_directory.empty() ? std::string{} : rom_sha256(rom);
+  save_prefix_ = persistence::save_data_prefix(path, options_.save_directory,
+                                               identity, stats_.cartridge_save_kind);
   cartridge_save_path_ = persistence::cartridge_save_path(save_prefix_);
   cartridge_save_enabled_ =
       configured != gba::core::GamePakSaveType::none &&
@@ -222,17 +225,21 @@ bool DesktopApp::load_rom_from_path(const std::string& path, bool allow_rollback
   retry_cartridge_save_enable_ = false;
   frames_since_save_flush_ = 0;
 
-  if (cartridge_save_enabled_) {
-    if (!options_.save_directory.empty()) {
-      std::error_code ec;
-      std::filesystem::create_directories(
-          persistence::native_path(options_.save_directory), ec);
-      if (ec) {
-        std::cerr << "gba-desktop: warning: cannot create save directory "
-                  << options_.save_directory << ": " << ec.message() << "\n";
-      }
+  if (!options_.save_directory.empty()) {
+    std::error_code ec;
+    std::filesystem::create_directories(persistence::native_path(options_.save_directory), ec);
+    if (ec) {
+      std::cerr << "gba-desktop: warning: cannot create save directory "
+                << options_.save_directory << ": " << ec.message() << "\n";
     }
+  }
+  if (!allow_rollback && !options_.import_save_path.empty()) {
+    if (!import_initial_cartridge_save(configured)) {
+      return false;
+    }
+  } else if (cartridge_save_enabled_) {
     const auto save_path = persistence::native_path(cartridge_save_path_);
+    const auto save_size = runtime_.session().memory().export_game_pak_save().size();
     std::error_code save_ec;
     const bool recovery_needed = !std::filesystem::exists(save_path, save_ec) &&
         std::filesystem::exists(persistence::native_path(cartridge_save_path_ + ".old"),
@@ -247,7 +254,7 @@ bool DesktopApp::load_rom_from_path(const std::string& path, bool allow_rollback
                 << cartridge_save_path_ << ".old\n";
     }
     const std::vector<std::uint8_t> existing =
-        cartridge_save_enabled_ ? persistence::read_binary_file(cartridge_save_path_)
+        cartridge_save_enabled_ ? persistence::read_binary_file(cartridge_save_path_, save_size)
                                 : std::vector<std::uint8_t>{};
     if (cartridge_save_enabled_ && std::filesystem::exists(save_path, save_ec)) {
       if (runtime_.session().memory().import_game_pak_save(configured, existing)) {
@@ -272,8 +279,15 @@ bool DesktopApp::load_rom_from_path(const std::string& path, bool allow_rollback
         }
         std::cerr << "; starting with a fresh save\n";
       }
+    } else if (cartridge_save_enabled_ && !options_.save_directory.empty()) {
+      const auto legacy = persistence::native_path(options_.save_directory) /
+          persistence::native_path(persistence::cartridge_save_path(path)).filename();
+      if (std::filesystem::is_regular_file(legacy, save_ec)) {
+        std::cerr << "gba-desktop: legacy raw save at " << legacy
+                  << "; use --import-save to select it for this ROM\n";
+      }
     }
-      cartridge_save_snapshot_ = runtime_.session().memory().export_game_pak_save();
+    cartridge_save_snapshot_ = runtime_.session().memory().export_game_pak_save();
   } else {
     // No cartridge-backed save: leave the path empty so shutdown cannot create
     // a spurious zero-length .sav next to the ROM.
@@ -286,6 +300,40 @@ bool DesktopApp::load_rom_from_path(const std::string& path, bool allow_rollback
   clear_input();
   clear_queued_audio();
   next_frame_deadline_ = Clock::now();
+  return true;
+}
+
+bool DesktopApp::import_initial_cartridge_save(gba::core::GamePakSaveType type) {
+  if (!cartridge_save_enabled_) {
+    std::cerr << "gba-desktop: --import-save requires cartridge-backed saving\n";
+    return false;
+  }
+  const auto target = persistence::native_path(cartridge_save_path_);
+  const auto orphan = persistence::native_path(cartridge_save_path_ + ".old");
+  std::error_code ec;
+  if (std::filesystem::symlink_status(target, ec).type() != std::filesystem::file_type::not_found ||
+      std::filesystem::symlink_status(orphan, ec).type() != std::filesystem::file_type::not_found) {
+    std::cerr << "gba-desktop: --import-save needs an unused save slot at " << target << "\n";
+    return false;
+  }
+  auto& memory = runtime_.session().memory();
+  const auto expected_size = memory.export_game_pak_save().size();
+  auto imported = persistence::read_binary_file(options_.import_save_path, expected_size);
+  if (!memory.import_game_pak_save(type, imported)) {
+    std::cerr << "gba-desktop: raw save unreadable or incompatible with "
+              << save_kind_name(type) << " (expected " << expected_size << " bytes)\n";
+    return false;
+  }
+  if (!persistence::write_file_atomic(cartridge_save_path_, imported,
+                                      persistence::ExistingFile::preserve) ||
+      persistence::read_binary_file(cartridge_save_path_, expected_size) != imported) {
+    std::cerr << "gba-desktop: could not create and verify the imported save at " << target << "\n";
+    return false;
+  }
+  cartridge_save_snapshot_ = std::move(imported);
+  cartridge_save_initialized_on_disk_ = true;
+  stats_.cartridge_save_loaded = true;
+  std::cerr << "gba-desktop: imported and verified cartridge save at " << target << "\n";
   return true;
 }
 

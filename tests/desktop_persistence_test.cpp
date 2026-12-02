@@ -32,6 +32,7 @@ namespace {
 namespace fs = std::filesystem;
 using gba::desktop::persistence::backup_file;
 using gba::desktop::persistence::cartridge_save_path;
+using gba::desktop::persistence::ExistingFile;
 using gba::desktop::persistence::read_binary_file;
 using gba::desktop::persistence::recover_file_orphan;
 using gba::desktop::persistence::save_data_prefix;
@@ -201,21 +202,47 @@ void test_utf8_paths(const fs::path& dir) {
 
   const std::string prefix =
       save_data_prefix(path, (dir / std::filesystem::u8path(u8"saves\u00e9"))
-                                 .u8string());
+                                 .u8string(), "digest", "sram32k");
   expect(cartridge_save_path(prefix) == prefix + ".sav",
          "save path suffix works for UTF-8 prefixes");
 }
 
 void test_save_paths(const fs::path& dir) {
   const std::string rom = (dir / "My Game (USA).gba").string();
-  expect(save_data_prefix(rom, "") == rom, "prefix defaults to ROM path");
-  const std::string prefix = save_data_prefix(rom, (dir / "saves").string());
-  expect(prefix == (dir / "saves" / "My Game (USA).gba").string(),
-         "prefix uses save directory plus ROM file name");
+  const auto managed_dir = (dir / "saves").u8string();
+  expect(save_data_prefix(rom, "", "", "sram32k") == rom, "prefix defaults to ROM path");
+  const auto prefix = save_data_prefix(rom, managed_dir, "digest", "sram32k");
+  expect(prefix == (dir / "saves" / "digest.sram32k").u8string(),
+         "managed prefix uses the ROM digest and hardware type");
+  expect(save_data_prefix("renamed.gba", managed_dir, "digest", "sram32k") == prefix,
+         "renaming a ROM keeps its slot");
+  expect(save_data_prefix(rom, managed_dir, "different-digest", "sram32k") != prefix,
+         "different ROM bytes get a different slot");
+  expect(save_data_prefix(rom, managed_dir, "digest", "eeprom8k") != prefix,
+         "different backup hardware gets a different slot");
   expect(cartridge_save_path(rom) == rom + ".sav", "cartridge save path suffix");
   expect(save_state_path(rom, 1) == rom + ".state1", "save-state path suffix");
   expect(save_state_path(prefix, 2) == prefix + ".state2",
          "save-state path independent of cartridge saving");
+}
+
+void test_exclusive_creation(const fs::path& dir) {
+  const auto path = (dir / "import.sav").u8string();
+  std::promise<void> ready;
+  auto start = ready.get_future().share();
+  auto write = [&](const char* value) {
+    return std::async(std::launch::async, [&, value] {
+      start.wait();
+      return write_file_atomic(path, bytes_of(value), ExistingFile::preserve);
+    });
+  };
+  auto first = write("first");
+  auto second = write("second");
+  ready.set_value();
+  const bool first_won = first.get();
+  expect(first_won != second.get(), "only one concurrent import creates the save");
+  expect(contents_of(path) == (first_won ? "first" : "second"),
+         "the complete winning payload remains in the save");
 }
 
 void test_async_save(const fs::path& dir) {
@@ -277,6 +304,7 @@ int main() {
   test_backup_preserves_rejected_save(dir);
   test_utf8_paths(dir);
   test_save_paths(dir);
+  test_exclusive_creation(dir);
   test_async_save(dir);
 
   std::error_code ec;

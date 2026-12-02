@@ -1,6 +1,7 @@
 """Exercise desktop save failures and restart recovery using generated ROMs."""
 
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -28,6 +29,48 @@ def wait_for_log(process, log, message):
     raise AssertionError(f"did not observe {message!r}\n{log.read_text()}")
 
 
+def managed_save_safety(host, root, rom):
+    saves = root / "managed"
+    saves.mkdir()
+    raw = saves / f"{rom.name}.sav"
+    legacy = b"\x44" * 32768
+    raw.write_bytes(legacy)
+    imported = run(host, "--rom", rom, "--save-directory", saves, "--import-save", raw,
+                   "--quit-after", 2)
+    require(imported.returncode == 0 and "imported and verified cartridge save" in imported.stderr,
+            imported.stderr)
+    first = saves / f"{hashlib.sha256(rom.read_bytes()).hexdigest()}.sram32k.sav"
+    require(first.read_bytes() == b"\x45" + legacy[1:], "imported save did not reach the game")
+
+    repeated = run(host, "--rom", rom, "--save-directory", saves, "--import-save", raw,
+                   "--quit-after", 2)
+    require(repeated.returncode == 3 and "needs an unused save slot" in repeated.stderr,
+            repeated.stderr)
+    require(first.read_bytes() == b"\x45" + legacy[1:], "repeat import replaced live data")
+
+    duplicate = root / "another" / rom.name
+    duplicate.parent.mkdir()
+    duplicate.write_bytes(rom.read_bytes() + b"\x00" * 4)
+    second = saves / f"{hashlib.sha256(duplicate.read_bytes()).hexdigest()}.sram32k.sav"
+    invalid = root / "invalid.sav"
+    invalid.write_bytes(b"too short")
+    rejected = run(host, "--rom", duplicate, "--save-directory", saves, "--import-save", invalid,
+                   "--quit-after", 2)
+    require(rejected.returncode == 3 and "raw save unreadable or incompatible" in rejected.stderr,
+            rejected.stderr)
+    require(not second.exists(), "invalid import created a slot")
+    fresh = run(host, "--rom", duplicate, "--save-directory", saves, "--quit-after", 2)
+    require(fresh.returncode == 0 and second.read_bytes()[:1] == b"\x00", fresh.stderr)
+    require(raw.read_bytes() == legacy, "a duplicate display name changed the legacy raw save")
+
+    renamed = root / "renamed.gba"
+    renamed.write_bytes(rom.read_bytes())
+    resumed = run(host, "--rom", renamed, "--save-directory", saves, "--quit-after", 2)
+    require(resumed.returncode == 0 and "loaded cartridge save" in resumed.stderr
+            and first.read_bytes() == b"\x46" + legacy[1:], resumed.stderr)
+    require(second.read_bytes()[:1] == b"\x00", "other ROM's save changed")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--exe", required=True, type=Path)
@@ -42,6 +85,7 @@ def main():
         save = root / "progress.gba.sav"
         subprocess.run([sys.executable, generator, "--kind", "sram", "--output", rom],
                        check=True, capture_output=True, timeout=10)
+        managed_save_safety(host, root, rom)
         file_at_directory = root / "no-directory"
         file_at_directory.write_bytes(b"keep this file")
         failed = run(host, "--rom", rom, "--save-directory", file_at_directory,

@@ -5,6 +5,19 @@ historical results and branch discussions.
 
 ## 2026-12-01 integration checks
 
+- The source-built public ROM with SHA-256
+  `073ac37db89b791a589ec93853074043b31d0c931f43f4a69afa7319248ec8bb`
+  gave **130/130** I/O, **1956/2020** timing, **4/12** misc edge and all ten
+  previously passing numeric suites. All 64 timing failures are near-immediate
+  DMA/timer probes with an expected value of two cycles. The engine currently
+  drains the entire immediate DMA at the end of the enabling instruction. DMA
+  startup and CPU bus ownership need to be traced at the access boundary.
+- The timed vertical window latch adds the offscreen-reset match for **4/7**.
+  VCOUNT hits 227 on the last hidden line. It never reaches 228, so a window
+  whose end is set to 228 stays open across the frame wrap. The remaining
+  mismatches are both layer-toggle probes and OAM update delay. The one-step
+  control still returns **0/7**. [Hosted evidence](https://github.com/gthgomez/GBA_Emulator/actions/runs/46774011268)
+
 - Native Windows, MinGW 12.2.0. All 36 verifiers and the core benchmark checksums
   passed on the renderer baseline plus the Thumb fix. The I/O verifier ran all
   130 cases at each of two Thumb word alignments.
@@ -23,8 +36,8 @@ historical results and branch discussions.
 - The resulting timed gate reported **3/7** on the retained fixture. Basic
   Mode 3, Basic Mode 4, and degenerate OBJ matched. Both layer-toggle cases,
   OAM update delay, and window offscreen reset reached their separate guest
-  routines and returned different timed frame hashes. These differences remain
-  open. The one-step control returned **0/7**.
+  routines and returned different timed frame hashes on that baseline. The
+  one-step control returned **0/7**.
 - Windows consumes the runtime source list in `cmake/GbaCoreSources.cmake`.
   The Android host uses it when building against this revision. The desktop build adds its three local
   verification sources. The public conformance workflow builds the pinned MIT
