@@ -113,6 +113,10 @@ int main() {
   cpu.set_register(14, 0x08000104);
   cpu.set_register(15, BiosHleConstants::kIrqVectorAddress);
   expect(session->step().step.has_value(), "outer dispatch");
+  // Historical HLE stored the outer return LR in the guest BIOS flag word.
+  // Recreate those historical RAM bytes before checking the original v3/v4 hashes.
+  expect(session->memory().write32(BiosHleConstants::kInterruptCheckFlags, 0x08000104),
+         "seed historical active IRQ snapshot bytes");
   const auto active = SaveStateCodec::encode(*session);
   // Registers precede 21 scalar bytes, two empty vector counts and the window latch.
   for (std::size_t byte = 0; byte < 52; ++byte) {
@@ -146,7 +150,7 @@ int main() {
   expect(session->step().step.has_value(), "inner dispatch");
 
   const auto encoded = SaveStateCodec::encode(*session);
-  expect(encoded[4] == 7, "new snapshots include the window latch");
+  expect(encoded[4] == SaveStateCodec::kVersion, "nested IRQ uses the current snapshot format");
   // The outer registers precede two flags, the work count and the window latch.
   for (std::size_t byte = 0; byte < 52; ++byte) {
     expect_corruption_rejected(encoded, encoded.size() - 59 + byte);

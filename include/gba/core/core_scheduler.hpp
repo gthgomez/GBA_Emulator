@@ -170,6 +170,7 @@ class CoreScheduler {
   CoreScanlineObserver set_scanline_observer(CoreScanlineObserver observer);
 
   [[nodiscard]] CoreDeviceTickResult advance_devices(std::uint32_t cycles);
+  [[nodiscard]] DmaRunResult run_ready_immediate_dma();
   [[nodiscard]] DmaRunResult run_immediate_dma();
   [[nodiscard]] bool service_pending_irq(
       bool from_data_access = false,

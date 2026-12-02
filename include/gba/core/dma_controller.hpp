@@ -55,6 +55,7 @@ class DmaController {
     std::uint32_t current_destination = 0;
     std::uint32_t current_count = 0;
     std::uint32_t data_latch = 0;
+    std::uint8_t immediate_start_delay_cycles = 0;
   };
 
   struct State {
@@ -81,6 +82,8 @@ class DmaController {
   [[nodiscard]] bool transfer_32bit(std::size_t channel) const;
   [[nodiscard]] bool irq_on_completion(std::size_t channel) const;
   [[nodiscard]] bool immediate_pending() const;
+  [[nodiscard]] std::uint32_t cycles_until_immediate_ready() const;
+  [[nodiscard]] bool advance_immediate_start_delay(std::uint32_t cycles);
   [[nodiscard]] DmaAddressControl destination_control(std::size_t channel) const;
   [[nodiscard]] DmaAddressControl source_control(std::size_t channel) const;
   [[nodiscard]] DmaStartTiming start_timing(std::size_t channel) const;
@@ -89,6 +92,9 @@ class DmaController {
   [[nodiscard]] DmaRunResult run_immediate(MemoryBus& memory,
                                            InterruptController& interrupts,
                                            const WaitStateControl* waitcnt = nullptr);
+  [[nodiscard]] DmaRunResult run_ready_immediate(MemoryBus& memory,
+                                                 InterruptController& interrupts,
+                                                 const WaitStateControl* waitcnt = nullptr);
   [[nodiscard]] DmaRunResult run_trigger(DmaTrigger trigger, MemoryBus& memory,
                                          InterruptController& interrupts,
                                          const WaitStateControl* waitcnt = nullptr);
@@ -109,6 +115,10 @@ class DmaController {
   [[nodiscard]] Channel& checked_channel(std::size_t channel);
   [[nodiscard]] const Channel& checked_channel(std::size_t channel) const;
   void refresh_immediate_pending();
+  [[nodiscard]] DmaRunResult run_trigger_impl(DmaTrigger trigger, MemoryBus& memory,
+                                              InterruptController& interrupts,
+                                              const WaitStateControl* waitcnt,
+                                              bool ready_only);
   [[nodiscard]] std::uint32_t normalized_word_count(std::size_t channel) const;
   [[nodiscard]] static std::uint32_t effective_source_address(std::size_t channel,
                                                               std::uint32_t address);

@@ -4,6 +4,8 @@
 #include "gba/core/state_hash.hpp"
 #include "gba/core/wait_state_control.hpp"
 
+#include <algorithm>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 
@@ -208,6 +210,7 @@ void DmaController::reset() {
     channel.current_destination = 0;
     channel.current_count = 0;
     channel.data_latch = 0;
+    channel.immediate_start_delay_cycles = 0;
   }
   immediate_pending_ = false;
 }
@@ -255,8 +258,12 @@ void DmaController::write_control(std::size_t channel, std::uint16_t value) {
   const bool is_immediate =
       is_enabled && start_timing(channel) == DmaStartTiming::immediate;
   if (is_immediate) {
+    if (!was_immediate) {
+      state.immediate_start_delay_cycles = 3U;
+    }
     immediate_pending_ = true;
   } else if (was_immediate) {
+    state.immediate_start_delay_cycles = 0;
     refresh_immediate_pending();
   }
 }
@@ -301,6 +308,32 @@ bool DmaController::immediate_pending() const {
   return immediate_pending_;
 }
 
+std::uint32_t DmaController::cycles_until_immediate_ready() const {
+  std::uint32_t cycles = std::numeric_limits<std::uint32_t>::max();
+  for (std::size_t channel = 0; channel < kChannelCount; ++channel) {
+    if (enabled(channel) && start_timing(channel) == DmaStartTiming::immediate) {
+      cycles = std::min<std::uint32_t>(
+          cycles, channels_[channel].immediate_start_delay_cycles);
+    }
+  }
+  return cycles == std::numeric_limits<std::uint32_t>::max() ? 0U : cycles;
+}
+
+bool DmaController::advance_immediate_start_delay(std::uint32_t cycles) {
+  if (cycles == 0) return cycles_until_immediate_ready() == 0;
+  for (std::size_t channel = 0; channel < kChannelCount; ++channel) {
+    if (!enabled(channel) || start_timing(channel) != DmaStartTiming::immediate) {
+      continue;
+    }
+    Channel& state = channels_[channel];
+    state.immediate_start_delay_cycles = static_cast<std::uint8_t>(
+        cycles >= state.immediate_start_delay_cycles
+            ? 0U
+            : state.immediate_start_delay_cycles - cycles);
+  }
+  return cycles_until_immediate_ready() == 0;
+}
+
 DmaAddressControl DmaController::destination_control(std::size_t channel) const {
   return static_cast<DmaAddressControl>((checked_channel(channel).control >> 5) & 0x3U);
 }
@@ -324,6 +357,12 @@ std::uint64_t DmaController::state_hash() const {
     hasher.add_u32(channel.current_destination);
     hasher.add_u32(channel.current_count);
     hasher.add_u32(channel.data_latch);
+    // Keep all legacy snapshots' hashes stable. A pending startup delay is the
+    // only new state that distinguishes the extended DMA scheduler.
+    if (channel.immediate_start_delay_cycles != 0) {
+      hasher.add_u32(0x444D4153U);
+      hasher.add_u8(channel.immediate_start_delay_cycles);
+    }
   }
   hasher.add_bool(immediate_pending_);
   return hasher.value();
@@ -353,6 +392,14 @@ bool DmaController::load_state(const State& state) {
         channel_state.current_count != 0) {
       return false;
     }
+    const bool immediate_enabled =
+        (channel_state.control & kEnableFlag) != 0 &&
+        ((channel_state.control >> 12U) & 0x3U) ==
+            static_cast<std::uint16_t>(DmaStartTiming::immediate);
+    if (channel_state.immediate_start_delay_cycles > 3U ||
+        (!immediate_enabled && channel_state.immediate_start_delay_cycles != 0)) {
+      return false;
+    }
     // Programmed COUNT and the latched counter can differ after a register
     // write while enabled. Validate the incoming counter against hardware
     // capacity, independently of either controller's programmed COUNT.
@@ -373,12 +420,24 @@ bool DmaController::load_state(const State& state) {
 DmaRunResult DmaController::run_immediate(MemoryBus& memory,
                                           InterruptController& interrupts,
                                           const WaitStateControl* waitcnt) {
-  return run_trigger(DmaTrigger::immediate, memory, interrupts, waitcnt);
+  return run_trigger_impl(DmaTrigger::immediate, memory, interrupts, waitcnt, false);
+}
+
+DmaRunResult DmaController::run_ready_immediate(
+    MemoryBus& memory, InterruptController& interrupts,
+    const WaitStateControl* waitcnt) {
+  return run_trigger_impl(DmaTrigger::immediate, memory, interrupts, waitcnt, true);
 }
 
 DmaRunResult DmaController::run_trigger(DmaTrigger trigger, MemoryBus& memory,
                                         InterruptController& interrupts,
                                         const WaitStateControl* waitcnt) {
+  return run_trigger_impl(trigger, memory, interrupts, waitcnt, false);
+}
+
+DmaRunResult DmaController::run_trigger_impl(
+    DmaTrigger trigger, MemoryBus& memory, InterruptController& interrupts,
+    const WaitStateControl* waitcnt, bool ready_only) {
   DmaRunResult result{0, 0, false, 0};
   const DmaStartTiming timing = trigger_timing(trigger);
   if (trigger == DmaTrigger::fifo_a || trigger == DmaTrigger::fifo_b) {
@@ -390,6 +449,12 @@ DmaRunResult DmaController::run_trigger(DmaTrigger trigger, MemoryBus& memory,
     if (!enabled(channel) || start_timing(channel) != timing) {
       continue;
     }
+    if (trigger == DmaTrigger::immediate && ready_only &&
+        channels_[channel].immediate_start_delay_cycles != 0) {
+      immediate_still_pending = true;
+      continue;
+    }
+    channels_[channel].immediate_start_delay_cycles = 0;
     if (!execute_channel(channel, memory, interrupts, waitcnt, result.units_transferred,
                          result.bus_cycles, trigger != DmaTrigger::immediate)) {
       result.unsupported_request = true;

@@ -1604,8 +1604,14 @@ CoreDeviceTickResult CoreScheduler::advance_devices(std::uint32_t cycles) {
         line_cycle < PpuTiming::kVisibleCycles ? PpuTiming::kVisibleCycles
         : line_cycle < PpuTiming::kHblankFlagCycles ? PpuTiming::kHblankFlagCycles
                                                    : PpuTiming::kCyclesPerLine;
-    const std::uint32_t interval = std::min<std::uint32_t>(
+    std::uint32_t interval = std::min<std::uint32_t>(
         dma_interval ? dma_remaining : cpu_remaining, boundary - line_cycle);
+    if (!dma_interval && dma_.immediate_pending()) {
+      const std::uint32_t until_dma_start = dma_.cycles_until_immediate_ready();
+      if (until_dma_start != 0) {
+        interval = std::min(interval, until_dma_start);
+      }
+    }
     if (dma_interval) {
       dma_remaining -= interval;
     } else {
@@ -1632,6 +1638,12 @@ CoreDeviceTickResult CoreScheduler::advance_devices(std::uint32_t cycles) {
 
     const auto timer0_delta = timers_.overflow_count_at(0) - timer0_before;
     const auto timer1_delta = timers_.overflow_count_at(1) - timer1_before;
+    const bool immediate_dma_became_ready =
+        !dma_interval && dma_.immediate_pending() &&
+        dma_.advance_immediate_start_delay(interval);
+    if (immediate_dma_became_ready && allow_new_dma) {
+      accumulate_dma(run_ready_immediate_dma());
+    }
     // Most instruction intervals cannot trigger DMA. Keep their path free of
     // event-queue accounting while still ticking every device above/below.
     if (ppu_events.hblank_entries != 0 || ppu_events.vblank_entries != 0 ||
@@ -1734,6 +1746,10 @@ CoreDeviceTickResult CoreScheduler::advance_devices(std::uint32_t cycles) {
 
 DmaRunResult CoreScheduler::run_immediate_dma() {
   return dma_.run_immediate(memory_, interrupts_, waitcnt_);
+}
+
+DmaRunResult CoreScheduler::run_ready_immediate_dma() {
+  return dma_.run_ready_immediate(memory_, interrupts_, waitcnt_);
 }
 
 bool CoreScheduler::service_pending_irq(bool from_data_access,
@@ -1960,7 +1976,7 @@ CoreSchedulerStepResult CoreScheduler::step_arm(
       const CoreDeviceTickResult remaining_devices = advance_devices(remaining_cycles);
       merge_device_ticks(devices, remaining_devices);
     }
-    dma_result = run_immediate_dma();
+    dma_result = run_ready_immediate_dma();
     if (dma_result.bus_cycles != 0) {
       const CoreDeviceTickResult dma_devices = advance_devices(dma_result.bus_cycles);
       merge_device_ticks(devices, dma_devices);
@@ -2191,7 +2207,7 @@ CoreSchedulerStepResult CoreScheduler::step_thumb(
       const CoreDeviceTickResult remaining_devices = advance_devices(remaining_cycles);
       merge_device_ticks(devices, remaining_devices);
     }
-    dma_result = run_immediate_dma();
+    dma_result = run_ready_immediate_dma();
     if (dma_result.bus_cycles != 0) {
       const CoreDeviceTickResult dma_devices = advance_devices(dma_result.bus_cycles);
       merge_device_ticks(devices, dma_devices);
@@ -2500,7 +2516,7 @@ std::optional<CoreSchedulerStepResult> CoreScheduler::advance_hle_work() {
   suppress_next_thumb_prefetch_execute_bubble_ = false;
   CoreDeviceTickResult devices{};
   const auto frame_before_dma = scheduler_cycles_ / PpuTiming::kCyclesPerFrame;
-  const auto dma = run_immediate_dma();
+  const auto dma = run_ready_immediate_dma();
   if (dma.bus_cycles != 0) devices = advance_devices(dma.bus_cycles);
   const auto result = [&](std::uint32_t cycles, bool irq_serviced) {
     return CoreSchedulerStepResult{

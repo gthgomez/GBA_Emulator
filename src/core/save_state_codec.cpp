@@ -211,6 +211,9 @@ void write_dma_state(std::vector<std::uint8_t>& out,
     write_u32(out, channel.data_latch);
   }
   write_bool(out, dma.immediate_pending);
+  if (dma.immediate_pending) {
+    for (const auto& channel : dma.channels) write_u8(out, channel.immediate_start_delay_cycles);
+  }
 }
 
 void write_ppu_state(std::vector<std::uint8_t>& out, const PpuTiming::State& ppu) {
@@ -605,7 +608,7 @@ bool parse_timers_state(Reader& reader, Timers::State& timers) {
   return true;
 }
 
-bool parse_dma_state(Reader& reader, DmaController::State& dma) {
+bool parse_dma_state(Reader& reader, DmaController::State& dma, std::uint32_t version) {
   for (DmaController::DmaChannelState& channel : dma.channels) {
     if (!reader.read_u32(channel.source) ||
         !reader.read_u32(channel.destination) ||
@@ -618,7 +621,13 @@ bool parse_dma_state(Reader& reader, DmaController::State& dma) {
       return false;
     }
   }
-  return reader.read_bool(dma.immediate_pending);
+  if (!reader.read_bool(dma.immediate_pending)) return false;
+  if (version >= 9 && dma.immediate_pending) {
+    for (auto& channel : dma.channels) {
+      if (!reader.read_u8(channel.immediate_start_delay_cycles)) return false;
+    }
+  }
+  return true;
 }
 
 bool parse_ppu_state(Reader& reader, PpuTiming::State& ppu) {
@@ -956,7 +965,7 @@ SaveStateDecodeResult SaveStateCodec::decode_into(
   if (!parse_cpu_state(reader, cpu) || !parse_memory_state(reader, *memory) ||
       !parse_interrupt_state(reader, interrupt_enable, interrupt_flags,
                              master_enabled) ||
-      !parse_timers_state(reader, timers) || !parse_dma_state(reader, dma) ||
+      !parse_timers_state(reader, timers) || !parse_dma_state(reader, dma, version) ||
       !parse_ppu_state(reader, ppu) || !parse_apu_state(reader, apu) ||
       !reader.read_u16(pressed_mask) || !reader.read_u16(keycnt) ||
       !reader.read_u16(waitcnt) || !reader.read_u8(bios_mode) ||

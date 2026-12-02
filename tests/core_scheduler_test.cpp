@@ -268,14 +268,21 @@ int main() {
   dma.write_word_count(0, 1);
   dma.write_control(0, 0x8400);
   const gba::core::CoreSchedulerStepResult dma_step = scheduler.step_arm(kAddR0R0Imm1);
-  expect(dma_step.immediate_dma.channels_executed == 1,
-         "scheduler runs enabled immediate DMA after CPU step");
-  expect(dma_step.immediate_dma.units_transferred == 1,
-         "scheduler reports DMA transfer units");
-  expect(dma_step.immediate_dma.bus_cycles == 9,
+  expect(dma_step.immediate_dma.channels_executed == 0,
+         "immediate DMA remains pending during its three-cycle startup delay");
+  expect(scheduler.scheduler_cycles() == 1,
+         "CPU time advances while immediate DMA is waiting to start");
+  expect(memory.read32(0x03000000).value_or(0) == 0,
+         "immediate DMA leaves destination untouched during startup delay");
+  const auto started_dma = scheduler.advance_devices(2);
+  expect(started_dma.triggered_dma.channels_executed == 1,
+         "scheduler starts immediate DMA at the three-cycle edge");
+  expect(started_dma.triggered_dma.units_transferred == 1,
+         "scheduler reports immediate DMA transfer units");
+  expect(started_dma.triggered_dma.bus_cycles == 9,
          "scheduler reports immediate DMA bus occupancy");
-  expect(scheduler.scheduler_cycles() == 10,
-         "scheduler advances global cycles during immediate DMA bus occupancy");
+  expect(scheduler.scheduler_cycles() == 12,
+         "scheduler advances global cycles through startup and DMA bus occupancy");
   expect_read32(memory, 0x03000000, 0xAABBCCDD, "scheduler DMA copied word");
 
   cpu.reset();

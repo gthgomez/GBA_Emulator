@@ -279,6 +279,41 @@ int main() {
            "CPU registers unchanged during immediate DMA");
   }
 
+  // ==================================================================
+  // Test 5 — immediate DMA startup delay leaves the adjacent I/O load
+  // ==================================================================
+  {
+    auto session = std::make_unique<CoreSession>();
+    session->reset();
+    session->bios().set_mode(gba::core::BiosExecutionMode::hle);
+    session->timers().write_reload(0, 0);
+    session->timers().write_control(0, 0x0080U);
+    expect(session->memory().write16(0x03000100U, 0xBEEFU),
+           "startup-delay DMA source seeded");
+    session->dma().write_source(0, 0x03000100U);
+    session->dma().write_destination(0, 0x03000200U);
+    session->dma().write_word_count(0, 1);
+    session->dma().write_control(0, 0x8000U);
+
+    const auto before_start = session->scheduler().advance_devices(2U);
+    expect(before_start.triggered_dma.channels_executed == 0,
+           "immediate DMA waits until three startup cycles have elapsed");
+    expect(session->timers().counter(0) == 2U,
+           "timer includes the two cycles before DMA takeover");
+
+    session->cpu().set_register(1, 0x04000100U);
+    constexpr std::uint32_t kLdrhR0FromR1 = 0xE1D100B0U;
+    const auto load = session->scheduler().step_arm(kLdrhR0FromR1);
+    expect(load.cpu_step.status == gba::core::ExecuteStatus::executed,
+           "adjacent timer halfword load executes during startup window");
+    expect(session->cpu().register_value(0) == 2U,
+           "adjacent timer load samples the pre-takeover value");
+    expect(load.devices.triggered_dma.channels_executed == 1U,
+           "DMA takes over when its three-cycle startup delay expires");
+    expect(session->memory().read16(0x03000200U).value_or(0) == 0xBEEFU,
+           "delayed immediate DMA transfers after takeover");
+  }
+
   std::cout << "dma_master_time_test: PASS\n";
   return 0;
 }
