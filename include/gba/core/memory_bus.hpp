@@ -274,6 +274,8 @@ class MemoryBus {
   void set_io_callbacks(MemoryBusIoCallbacks callbacks);
   void clear_io_callbacks();
   [[nodiscard]] bool load_game_pak_rom(const std::vector<std::uint8_t>& data);
+  [[nodiscard]] bool load_game_pak_rom_at(const std::vector<std::uint8_t>& data,
+                                          const CartridgeRtc::Calendar& initial_clock);
   void clear_game_pak_rom();
   [[nodiscard]] bool has_cartridge_clock() const { return rtc_.has_value(); }
   [[nodiscard]] bool programming_eeprom() const { return eeprom_.busy_cycles != 0; }

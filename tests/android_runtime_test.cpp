@@ -146,9 +146,55 @@ void test_raster_presentation_lifecycle() {
          "reload discards old accumulation and renders a fresh frame");
 }
 
+void test_cartridge_clock_boot() {
+  using namespace gba::core;
+  const CartridgeRtc::Calendar first{24, 2, 28, 3, 23, 59, 59};
+  const CartridgeRtc::Calendar later{24, 3, 1, 5, 1, 2, 3};
+  auto runtime = std::make_unique<AndroidRuntime>();
+  auto& session = runtime->session();
+  auto& memory = session.memory();
+  std::vector<std::uint8_t> rom(256);
+  write_word(rom, 0, 0xEAFFFFFEU);
+  expect(runtime->load_rom(rom) == AndroidRuntimeStatus::ok, "plain cartridge loads");
+  const auto plain_hash = session.state_hash();
+  expect(runtime->load_rom_at(rom, first) == AndroidRuntimeStatus::ok &&
+             !memory.has_cartridge_clock() && session.state_hash() == plain_hash,
+         "host calendar has no effect on unmarked cartridges");
+
+  for (char c : std::string_view("SIIRTC_V001")) rom.push_back(c);
+  auto state = std::make_unique<MemoryBus::State>();
+  auto calendar = [&]() {
+    memory.save_state_into(*state);
+    return state->rtc.value().calendar;
+  };
+  expect(runtime->load_rom_at(rom, first) == AndroidRuntimeStatus::ok && calendar() == first,
+         "marked cartridge receives the supplied calendar on cold launch");
+  const auto initial_hash = session.state_hash();
+  expect(runtime->load_rom_at(rom, {23, 2, 29, 3, 0, 0, 0}) ==
+             AndroidRuntimeStatus::invalid_argument && session.state_hash() == initial_hash,
+         "invalid date leaves the current game unchanged");
+  memory.advance_cartridge_clock(CartridgeRtc::kCyclesPerSecond);
+  expect(calendar() == CartridgeRtc::Calendar{24, 2, 29, 4, 0, 0, 0},
+         "seeded clock rolls into leap day on guest time");
+  const auto snapshot = SaveStateCodec::encode(session);
+  const auto saved_hash = session.state_hash();
+  expect(runtime->load_rom_at(rom, later) == AndroidRuntimeStatus::ok && calendar() == later,
+         "a later cold launch sees a new calendar");
+  expect(SaveStateCodec::decode_into(session, snapshot).status == SaveStateDecodeStatus::ok &&
+             session.state_hash() == saved_hash,
+         "snapshot restore retains the serialized clock, including its fraction");
+  expect(runtime->load_rom_at(rom, first) == AndroidRuntimeStatus::ok &&
+             session.state_hash() == initial_hash,
+         "identical seed and ROM reproduce the initial machine");
+  expect(runtime->load_rom(rom) == AndroidRuntimeStatus::ok &&
+             calendar() == CartridgeRtc{}.calendar,
+         "default runtime remains deterministic");
+}
+
 }  // namespace
 
 int main() {
+  test_cartridge_clock_boot();
   using gba::core::AndroidRuntime;
   using gba::core::AndroidRuntimeStatus;
   using gba::core::Apu;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gba/core/cartridge_rtc.hpp"
 #include "gba/core/core_session.hpp"
 #include "gba/core/ppu_renderer.hpp"
 
@@ -7,6 +8,9 @@
 #include <cstdint>
 #include <optional>
 #include <vector>
+
+// Hosts targeting older pinned cores can keep using the deterministic load_rom API.
+#define GBA_ANDROID_RUNTIME_HAS_RTC_SEED 1
 
 namespace gba::core {
 
@@ -78,6 +82,9 @@ class AndroidRuntime {
 
   [[nodiscard]] AndroidRuntimeStatus reset();
   [[nodiscard]] AndroidRuntimeStatus load_rom(const std::vector<std::uint8_t>& rom);
+  // Caller-supplied civil time is used only at boot and only for RTC cartridges.
+  [[nodiscard]] AndroidRuntimeStatus load_rom_at(const std::vector<std::uint8_t>& rom,
+                                                 const CartridgeRtc::Calendar& initial_clock);
   [[nodiscard]] AndroidRuntimeStatus set_button_mask(std::uint16_t pressed_mask);
   void set_render_control(const PpuRenderControl& control);
   void set_state_hash_enabled(bool enabled);

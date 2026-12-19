@@ -537,14 +537,22 @@ void MemoryBus::clear_io_callbacks() {
 }
 
 bool MemoryBus::load_game_pak_rom(const std::vector<std::uint8_t>& data) {
-  if (data.empty() || data.size() > kGamePakRomWindowSize) {
+  return load_game_pak_rom_at(data, CartridgeRtc{}.calendar);
+}
+
+bool MemoryBus::load_game_pak_rom_at(const std::vector<std::uint8_t>& data,
+                                     const CartridgeRtc::Calendar& initial_clock) {
+  if (data.empty() || data.size() > kGamePakRomWindowSize ||
+      !CartridgeRtc::valid_date(initial_clock)) {
     return false;
   }
 
   game_pak_rom_ = std::make_shared<const std::vector<std::uint8_t>>(data);
   eeprom_ = {};
   rtc_.reset();
-  if (contains_ascii_marker(data, "SIIRTC_V")) rtc_.emplace();
+  if (contains_ascii_marker(data, "SIIRTC_V")) {
+    rtc_.emplace().calendar = initial_clock;
+  }
   return true;
 }
 

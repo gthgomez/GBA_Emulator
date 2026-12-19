@@ -99,11 +99,16 @@ AndroidRuntimeStatus AndroidRuntime::reset() {
 }
 
 AndroidRuntimeStatus AndroidRuntime::load_rom(const std::vector<std::uint8_t>& rom) {
-  if (rom.empty()) {
+  return load_rom_at(rom, CartridgeRtc{}.calendar);
+}
+
+AndroidRuntimeStatus AndroidRuntime::load_rom_at(const std::vector<std::uint8_t>& rom,
+                                                const CartridgeRtc::Calendar& initial_clock) {
+  if (rom.empty() || !CartridgeRtc::valid_date(initial_clock)) {
     return AndroidRuntimeStatus::invalid_argument;
   }
   session_.reset();
-  if (!session_.memory().load_game_pak_rom(rom)) {
+  if (!session_.memory().load_game_pak_rom_at(rom, initial_clock)) {
     return AndroidRuntimeStatus::rom_rejected;
   }
   const std::optional<GamePakSaveType> save_type =

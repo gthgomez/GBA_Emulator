@@ -10,22 +10,32 @@ date and time remain consistent if a serial transaction spans midnight.
 
 ## Time base and limits
 
-A fresh cartridge starts at 2000-01-01 00:00:00, weekday 6. One second elapses
-per 16,777,216 emulated cycles, including DMA. Pausing freezes this clock.
-Fast-forward advances it at guest speed. A soft memory reset keeps the clock.
-Loading a ROM afresh starts a new clock. Raw SRAM, Flash and EEPROM saves
-contain no host metadata. Use a compatible full state to resume the previous
-clock. An in-game time-based event could stop progressing after a fresh
-cartridge launch if the saved date is ahead of this initial date.
+The deterministic runtime entry point `load_rom` starts at 2000-01-01
+00:00:00, weekday 6. A host can instead call `AndroidRuntime::load_rom_at`
+with a validated calendar on a fresh cartridge launch. Its seven binary
+fields are year since 2000, month, day, weekday (Sunday 0), hour, minute and
+second. An invalid calendar fails before the previous game is reset.
+Unmarked cartridges never gain GPIO hardware. The core reads no host clock.
+The compile-time feature flag is `GBA_ANDROID_RUNTIME_HAS_RTC_SEED`.
 
-A host clock binding, elapsed time while closed, clock alarms, IRQ generation,
-other GPIO peripherals and detection without the library marker remain open.
+Each second takes 16,777,216 emulated cycles, including DMA. Pausing freezes
+the clock and fast-forward advances it at guest speed. A soft memory reset
+keeps the clock. Raw SRAM, Flash and EEPROM contain no clock metadata. A new
+host-supplied seed reflects elapsed local time between ordinary cold boots,
+but changes made by guest software, extra time gained with fast-forward,
+and changes of host time zone can move the next launch's clock relative to
+the last save. Compatible full snapshots restore their original calendar,
+fraction and serial transfer without resampling civil time.
+
+Clock alarms, IRQ generation, other GPIO peripherals and detection without
+the library marker remain open.
 No conclusion about a particular game's startup warning follows from a GPIO
 transaction alone.
 
 ## Verification
 
-Run the native `save_state_codec_test` verifier. It drives the bus directly,
+Run `android_runtime_test` for cold boot, leap-day rollover, invalid seed
+rejection and snapshot replay. Run the native `save_state_codec_test` verifier. It drives the bus directly,
 including duplicate low clock writes, a leap day, 12-hour PM, invalid input,
 mid-transaction replay, corruption and a legacy snapshot. State version 11
 adds a GPIO extension after the original display payload. Versions 3–10 are
