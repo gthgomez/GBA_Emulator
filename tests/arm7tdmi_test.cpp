@@ -1752,6 +1752,32 @@ int main() {
          "execute LDRB from HLE BIOS vector");
   expect(cpu.register_value(3) == 0x04, "LDRB from HLE BIOS vector reads byte zero");
 
+  {
+    Arm7tdmi writer;
+    writer.set_register(0, 0xDEADBEEFU);
+    const auto vector = memory.read32(0);
+    for (const std::uint32_t address : {0U, 0x3FFCU, 0x20000U, 0x01000000U}) {
+      writer.set_register(3, address);
+      for (const std::uint16_t op : {0x6018U, 0x7018U, 0x8018U}) {  // STR, STRB, STRH r0,[r3]
+        expect(writer.execute_thumb(op, memory) == ExecuteStatus::executed,
+               "Thumb store into read-only BIOS or unused aperture retires");
+      }
+      expect(writer.execute_arm(0xE4830004U, memory) == ExecuteStatus::executed &&
+                 writer.register_value(3) == address + 4,
+             "ignored ARM STR still performs post-index writeback");
+      writer.set_register(3, address);
+      expect(writer.execute_arm(0xE8A30003U, memory) == ExecuteStatus::executed &&
+                 writer.register_value(3) == address + 8,
+             "ignored STMIA retires every word and performs writeback");
+    }
+    expect(vector.has_value() && memory.read32(0) == vector && !memory.write32(0, 0),
+           "CPU store leaves vector and raw bus write protection intact");
+    writer.set_register(3, 0x02000008U);
+    expect(writer.execute_thumb(0x6018U, memory) == ExecuteStatus::executed &&
+               memory.read32(0x02000008U) == 0xDEADBEEFU,
+           "Thumb STR into ordinary RAM still writes");
+  }
+
   MemoryBus open_bus_memory;
   expect(open_bus_memory.load_game_pak_rom(rom_with_word(8, 0xE3A02001)),
          "open-bus test ROM with pipeline word loads");

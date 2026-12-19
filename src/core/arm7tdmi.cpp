@@ -9,6 +9,21 @@
 namespace gba::core {
 namespace {
 
+// ARM7TDMI stores to the read-only BIOS and adjacent unused aperture
+// complete without a data abort. Preserve raw bus rejection for debuggers
+// and loaders. A failed access anywhere else is still an execution error.
+[[nodiscard]] bool cpu_store8(MemoryBus& memory, std::uint32_t address, std::uint8_t value) {
+  return memory.write8(address, value) || MemoryBus::classify(address).region == Region::bios;
+}
+
+[[nodiscard]] bool cpu_store16(MemoryBus& memory, std::uint32_t address, std::uint16_t value) {
+  return memory.write16(address, value) || MemoryBus::classify(address).region == Region::bios;
+}
+
+[[nodiscard]] bool cpu_store32(MemoryBus& memory, std::uint32_t address, std::uint32_t value) {
+  return memory.write32(address, value) || MemoryBus::classify(address).region == Region::bios;
+}
+
 struct ShifterResult {
   std::uint32_t value;
   bool carry_valid;
@@ -3119,7 +3134,7 @@ ExecuteStatus Arm7tdmi::execute_thumb_memory_transfer(
           write_info.region == Region::game_pak_save || write_info.region == Region::io
               ? address
               : (address & ~0x3U);
-      return memory.write32(write_address, registers_.at(decoded.rd))
+      return cpu_store32(memory, write_address, registers_.at(decoded.rd))
                  ? ExecuteStatus::executed
                  : ExecuteStatus::unsupported;
     }
@@ -3129,7 +3144,7 @@ ExecuteStatus Arm7tdmi::execute_thumb_memory_transfer(
           write_info.region == Region::game_pak_save || write_info.region == Region::io
               ? address
               : address;
-      return memory.write8(write_address, static_cast<std::uint8_t>(registers_.at(decoded.rd) & 0xFFU))
+      return cpu_store8(memory, write_address, static_cast<std::uint8_t>(registers_.at(decoded.rd) & 0xFFU))
                  ? ExecuteStatus::executed
                  : ExecuteStatus::unsupported;
     }
@@ -3139,7 +3154,7 @@ ExecuteStatus Arm7tdmi::execute_thumb_memory_transfer(
           write_info.region == Region::game_pak_save || write_info.region == Region::io
               ? address
               : (address & ~0x1U);
-      return memory.write16(write_address,
+      return cpu_store16(memory, write_address,
                             static_cast<std::uint16_t>(registers_.at(decoded.rd) & 0xFFFFU))
                  ? ExecuteStatus::executed
                  : ExecuteStatus::unsupported;
@@ -3185,7 +3200,7 @@ ExecuteStatus Arm7tdmi::execute_thumb_block_transfer(
       if (!register_list_contains(decoded.register_list, index)) {
         continue;
       }
-      if (!memory.write32(address, registers_.at(index))) {
+      if (!cpu_store32(memory, address, registers_.at(index))) {
         return ExecuteStatus::unsupported;
       }
       address += 4U;
@@ -3213,13 +3228,13 @@ ExecuteStatus Arm7tdmi::execute_thumb_stack_transfer(
       if (!register_list_contains(decoded.register_list, index)) {
         continue;
       }
-      if (!memory.write32(address, registers_.at(index))) {
+      if (!cpu_store32(memory, address, registers_.at(index))) {
         return ExecuteStatus::unsupported;
       }
       address += 4U;
     }
     if (decoded.extra_register) {
-      if (!memory.write32(address, registers_.at(kLinkRegister))) {
+      if (!cpu_store32(memory, address, registers_.at(kLinkRegister))) {
         return ExecuteStatus::unsupported;
       }
     }
@@ -3306,7 +3321,7 @@ ExecuteStatus Arm7tdmi::execute_swap(const DecodedSwapInstruction& decoded,
     if (!old_value.has_value()) {
       return ExecuteStatus::unsupported;
     }
-    if (!memory.write8(address,
+    if (!cpu_store8(memory, address,
                        static_cast<std::uint8_t>(registers_.at(decoded.rm) & 0xFFU))) {
       return ExecuteStatus::unsupported;
     }
@@ -3318,7 +3333,7 @@ ExecuteStatus Arm7tdmi::execute_swap(const DecodedSwapInstruction& decoded,
   if (!old_value.has_value()) {
     return ExecuteStatus::unsupported;
   }
-  if (!memory.write32(address, registers_.at(decoded.rm))) {
+  if (!cpu_store32(memory, address, registers_.at(decoded.rm))) {
     return ExecuteStatus::unsupported;
   }
   registers_.at(decoded.rd) = old_value.value();
@@ -3558,7 +3573,7 @@ ExecuteStatus Arm7tdmi::execute_arm(std::uint32_t instruction, MemoryBus& memory
             force_user_bank ? user_bank_value(index) : registers_.at(index);
         const std::uint32_t stored_value =
             index == kPc ? raw_value + 12U : raw_value;
-        if (!memory.write32(address, stored_value)) {
+        if (!cpu_store32(memory, address, stored_value)) {
           return ExecuteStatus::unsupported;
         }
         address += 4U;
@@ -3648,7 +3663,7 @@ ExecuteStatus Arm7tdmi::execute_arm(std::uint32_t instruction, MemoryBus& memory
       return ExecuteStatus::unsupported;
     }
 
-    if (!memory.write16(MemoryBus::classify(address).region == Region::game_pak_save
+    if (!cpu_store16(memory, MemoryBus::classify(address).region == Region::game_pak_save
                             ? address
                             : (address & ~0x1U),
                         static_cast<std::uint16_t>(registers_.at(decoded.rd) & 0xFFFFU))) {
@@ -3717,7 +3732,7 @@ ExecuteStatus Arm7tdmi::execute_arm(std::uint32_t instruction, MemoryBus& memory
   }
 
   if (decoded.byte) {
-    if (!memory.write8(address,
+    if (!cpu_store8(memory, address,
                        static_cast<std::uint8_t>(registers_.at(decoded.rd) & 0xFFU))) {
       return ExecuteStatus::unsupported;
     }
@@ -3736,7 +3751,7 @@ ExecuteStatus Arm7tdmi::execute_arm(std::uint32_t instruction, MemoryBus& memory
     // ARM7TDMI quirk: STR of R15 stores the instruction address plus 12.
     const std::uint32_t stored_value =
         decoded.rd == kPc ? registers_.at(kPc) + 12U : registers_.at(decoded.rd);
-    if (!memory.write32(write_address, stored_value)) {
+    if (!cpu_store32(memory, write_address, stored_value)) {
       return ExecuteStatus::unsupported;
     }
   }
