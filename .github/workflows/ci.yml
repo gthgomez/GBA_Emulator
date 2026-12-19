@@ -5,7 +5,39 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
+  native-sanitizers:
+    name: Core ASan and UBSan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Instrument the core and every verifier
+        run: |
+          cmake -S . -B build/asan -DGBA_BUILD_TESTS=ON -DGBA_BUILD_DESKTOP=OFF \
+            -DGBA_WARNINGS_AS_ERRORS=ON \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -g1"
+          cmake --build build/asan --parallel 2
+      - name: Execute native regressions and snapshot replay
+        run: ctest --test-dir build/asan --no-tests=error --output-on-failure --output-junit native.xml
+      - name: Retain test output without cartridge data
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-sanitizers-${{ github.sha }}
+          retention-days: 14
+          path: |
+            build/asan/native.xml
+            build/asan/Testing/Temporary/LastTest.log
+
   core-tests:
     name: Core test suite (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
