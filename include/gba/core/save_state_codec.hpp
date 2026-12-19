@@ -52,10 +52,11 @@ struct SaveStateDecodeResult {
 //   10 : adds sampled display enables, evaluated OAM and affine/mosaic history.
 //   11 : adds optional cartridge RTC and in-flight serial data after display history.
 //   12 : preserves EEPROM read selection and remaining program time.
+//   13 : retains pending text enables and fetched tile indices.
 class SaveStateCodec {
  public:
   static constexpr std::uint32_t kMagic = 0x53534247;  // GBSS, little-endian.
-  static constexpr std::uint32_t kVersion = 12;
+  static constexpr std::uint32_t kVersion = 13;
 
   [[nodiscard]] static std::vector<std::uint8_t> encode(const CoreSession& session);
   [[nodiscard]] static SaveStateDecodeResult decode_into(

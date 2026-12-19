@@ -10,6 +10,15 @@
 
 namespace gba::core {
 
+// Timed text fetch history. Index zero is transparent in either color mode.
+struct TextFetchState {
+  std::array<std::uint16_t, 4> enabled_at{};
+  std::array<std::array<std::uint8_t, 8>, 4> tile{};
+  [[nodiscard]] bool active() const {
+    return enabled_at != decltype(enabled_at){} || tile != decltype(tile){};
+  }
+};
+
 struct PpuRenderControl {
   std::uint16_t dispcnt;
   std::array<std::uint16_t, 4> bg_control;
@@ -35,6 +44,7 @@ struct PpuRenderControl {
   // Timed scanlines supply the vertical comparator state. Static diagnostic
   // renders have only the register rectangle.
   std::optional<std::uint8_t> vertical_window_mask{};
+  TextFetchState text{};
 };
 
 struct PpuRenderStats {

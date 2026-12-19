@@ -407,6 +407,20 @@ int main() {
            "HBlank DMA actually copied the source in both transfer cases");
   }
 
+  for (const auto store : {0x7048U, 0x8008U, 0x6008U}) {
+    auto machine = std::make_unique<CoreSession>();
+    machine->configure_for_game_boot();
+    expect(machine->cpu().set_cpsr(0x3F), "Thumb display store");
+    machine->cpu().set_register(Arm7tdmi::kPc, 0x03000000);
+    machine->cpu().set_register(0, store == 0x7048U ? 1U : 0x100U);
+    machine->cpu().set_register(1, 0x04000000);
+    (void)machine->scheduler().advance_devices(44);
+    const auto step = machine->scheduler().step_thumb(store);
+    expect(step.data_access && step.data_access->pre_access_cycles == 2 &&
+               machine->ppu().scanline_render_control().text.enabled_at[0] == 46,
+           "byte, halfword and word writes latch DISPCNT in the store data phase");
+  }
+
   // IntrWait and VBlankIntrWait share one BIOS return path. Cartridge
   // sequential waits belong after wake, even for a return to Thumb code.
   for (const auto swi : {0xDF04U, 0xDF05U}) {

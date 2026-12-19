@@ -96,6 +96,7 @@ void PpuTiming::reset() {
   dispstat_control_ = 0;
   lcd_control_.fill(0);
   layer_enables_.fill(0);
+  text_ = {};
   evaluated_oam_.reset();
   affine_origins_.fill(0);
   mosaic_row_ = 0;
@@ -126,6 +127,12 @@ std::optional<std::uint16_t> PpuTiming::read_lcd_control(std::uint32_t address) 
 bool PpuTiming::write_lcd_control(std::uint32_t address, std::uint16_t value) {
   if (!is_lcd_control_address(address)) {
     return false;
+  }
+  if (address == kLcdControlStart && line_ < kVisibleLines && line_cycle_ < kVisibleCycles) {
+    const auto rising = (value & ~lcd_control_[0]) >> 8;
+    for (unsigned bg = 0; bg < 4; ++bg) {
+      if (rising & (1U << bg)) text_.enabled_at[bg] = line_cycle_;
+    }
   }
   lcd_control_.at(lcd_control_index(address)) =
       static_cast<std::uint16_t>(value & lcd_control_read_mask(address));
@@ -216,12 +223,40 @@ PpuRenderControl PpuTiming::scanline_render_control() const {
   PpuRenderControl control = render_control();
   control.vertical_window_mask = vertical_window_mask_;
   control.current_affine_origins = true;
+  control.text = text_;
   for (unsigned bg = 2; bg <= 3; ++bg) {
     control.bg_reference_x[bg] = affine_origins_[(bg - 2) * 2];
     control.bg_reference_y[bg] = affine_origins_[(bg - 2) * 2 + 1];
   }
   control.dispcnt &= static_cast<std::uint16_t>(0xE0FFU | (layer_enables_[0] << 8U));
   return control;
+}
+
+void PpuTiming::latch_text_tiles(const MemoryBus& memory) {
+  const unsigned mode = lcd_control_[0] & 7U;
+  if (mode > 1 || (lcd_control_[0] & 0x80U)) return;
+  const unsigned enabled = layer_enables_[0] & (lcd_control_[0] >> 8);
+  const auto mosaic_height = 1U + ((lcd_control_[lcd_control_index(0x0400004C)] >> 4) & 15U);
+  for (unsigned bg = 0; bg < (mode == 0 ? 4U : 2U); ++bg) {
+    if (!(enabled & (1U << bg))) continue;
+    const auto control = PpuBackgroundFetcher::decode_control(
+        lcd_control_[lcd_control_index(0x04000008U + bg * 2U)]);
+    const auto scroll = lcd_control_index(0x04000010U + bg * 4U);
+    const auto row = (control.raw & 0x40U) ? line_ - line_ % mosaic_height : line_;
+    const auto y = static_cast<std::uint16_t>(row + lcd_control_[scroll + 1]);
+    // The final aligned fetch straddles or follows the right edge. Retain
+    // indices, so later palette writes still affect a reused tile. This is
+    // a scanline approximation, not a simulation of individual VRAM beats.
+    const unsigned tile_x = (lcd_control_[scroll] + kVisibleWidth) & ~7U;
+    for (unsigned i = 0; i < 8; ++i) {
+      const auto pixel = PpuBackgroundFetcher::fetch_text_pixel(
+          memory, control, static_cast<std::uint16_t>(tile_x + i), y);
+      const unsigned bank = pixel && control.color_mode == BgColorMode::bpp4
+                                ? pixel->palette_bank * 16U : 0U;
+      text_.tile[bg][i] = pixel && !pixel->transparent
+          ? static_cast<std::uint8_t>(bank + pixel->color_index) : 0;
+    }
+  }
 }
 
 void PpuTiming::clock_vertical_windows() {
@@ -246,10 +281,8 @@ PpuTickEvents PpuTiming::tick(std::uint32_t cycles, InterruptController& interru
     const std::uint32_t step = std::min(cycles, cycles_to_event);
     // Layer enable is sampled early in HDraw and reaches the display two
     // lines later. A cleared DISPCNT bit also gates the compositor directly.
-    // Layer toggle 2 (aac98dc): the IRQ path writing at cycle 17 catches
-    // this line, while the DISPSTAT poll at cycles 36-37 misses it. Use
-    // the latest latch consistent with those traces. The exact edge inside
-    // that interval and the first tile after re-enable remain unresolved.
+    // Keep the sampled enable separate from the live gate and map fetch
+    // schedule. The edge at cycle 36 remains an approximation.
     constexpr unsigned layer_sample_cycle = 36;
     const bool before_sample = line_cycle_ < layer_sample_cycle;
     const bool before_capture = line_cycle_ < kVisibleCycles;
@@ -356,6 +389,11 @@ std::uint64_t PpuTiming::state_hash() const {
     hasher.add_u8(0x4C);
     hasher.add_bytes(layer_enables_);
   }
+  if (text_.active()) {
+    hasher.add_u8(0x54);
+    for (const auto cycle : text_.enabled_at) hasher.add_u16(cycle);
+    for (const auto& tile : text_.tile) hasher.add_bytes(tile);
+  }
   if (evaluated_oam_) {
     hasher.add_u8(0x4F);
     hasher.add_bytes(*evaluated_oam_);
@@ -376,6 +414,7 @@ PpuTiming::State PpuTiming::save_state() const {
   state.lcd_control = lcd_control_;
   state.vertical_window_mask = vertical_window_mask_;
   state.layer_enables = layer_enables_;
+  state.text = text_;
   state.evaluated_oam = evaluated_oam_;
   state.affine_origins = affine_origins_;
   state.mosaic_row = mosaic_row_;
@@ -384,6 +423,8 @@ PpuTiming::State PpuTiming::save_state() const {
 
 bool PpuTiming::load_state(const State& state) {
   if (state.vertical_window_mask > 3 || state.mosaic_row > 15 ||
+      std::any_of(state.text.enabled_at.begin(), state.text.enabled_at.end(),
+                  [&](auto cycle) { return cycle >= kVisibleCycles || cycle > state.line_cycle; }) ||
       std::any_of(state.layer_enables.begin(), state.layer_enables.end(),
                   [](auto bits) { return bits > 31; }) ||
       std::any_of(state.affine_origins.begin(), state.affine_origins.end(),
@@ -396,6 +437,7 @@ bool PpuTiming::load_state(const State& state) {
   lcd_control_ = state.lcd_control;
   vertical_window_mask_ = state.vertical_window_mask;
   layer_enables_ = state.layer_enables;
+  text_ = state.text;
   evaluated_oam_ = state.evaluated_oam;
   affine_origins_ = state.affine_origins;
   mosaic_row_ = state.mosaic_row;
@@ -450,6 +492,7 @@ void PpuTiming::enter_hblank(InterruptController& interrupts, PpuTickEvents& eve
 }
 
 void PpuTiming::enter_next_line(InterruptController& interrupts, PpuTickEvents& events) {
+  text_.enabled_at.fill(0);
   line_cycle_ = 0;
   ++line_;
   if (line_ == kTotalLines) {

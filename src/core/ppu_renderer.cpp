@@ -443,6 +443,25 @@ PpuRenderStats PpuRenderer::render_scanline(const MemoryBus& memory,
             sample_x = mosaic_block(sample_x, bg_mosaic_w);
             sample_y = mosaic_block(sample_y, bg_mosaic_h);
           }
+          const auto rise = control.text.enabled_at[bg_index];
+          if (rise != 0) {
+            // Text map fetches repeat every eight dots, staggered by layer.
+            // Estimate the live enable gate one dot before palette selection
+            // (cycle 46). A missed request leaves the previous tile in place
+            // until the next map slot. Sub-dot edge timing is approximate.
+            if (rise >= 42U + 4U * x) continue;
+            const auto column = (sample_x + control.bg_scroll_x[bg_index]) & 7U;
+            const auto map_cycle = 32U + bg_index + 4U * sample_x - 4U * column;
+            if (rise >= map_cycle) {
+              const auto index = control.text.tile[bg_index][column];
+              if (index != 0) {
+                const auto color = memory.read_video16(
+                    PpuBackgroundFetcher::kPaletteBase + 2U * index);
+                if (color && consider({normalize_color(*color), bg_index, bg.priority})) ++bg_pixels;
+              }
+              continue;
+            }
+          }
           const std::optional<BgPixel> bg_pixel = PpuBackgroundFetcher::fetch_text_pixel(
               memory, bg,
               static_cast<std::uint16_t>(sample_x + control.bg_scroll_x.at(bg_index)),

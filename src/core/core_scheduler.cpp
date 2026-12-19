@@ -39,6 +39,8 @@ constexpr std::uint32_t kHaltReturnCycles =
 constexpr std::uint32_t kHaltIrqRestoreCycles = 6U + 2U;
 constexpr std::uint32_t kTimerIoBase = 0x04000100U;
 constexpr std::uint32_t kTimerIoEnd = 0x04000110U;
+constexpr std::uint32_t kDispcntIo = 0x04000000U;
+constexpr std::uint32_t kDispcntStoreDataPhaseCycles = 2;
 constexpr std::uint32_t kDispstatIo = 0x04000004U;
 constexpr std::uint32_t kInterruptFlagIo = 0x04000202U;
 constexpr std::uint8_t kAutoIrqLatencyCycles = 5;  // trace-fitted (a729e69, 2026-05-11)
@@ -406,6 +408,9 @@ struct DataAccessTimingProbe {
                : 0;
   }
 
+  if ((data_access.address & ~1U) == kDispcntIo) {
+    return kDispcntStoreDataPhaseCycles;
+  }
   if (timer_io_address(data_access.address)) {
     return kTimerIoDataPhaseCycles;
   }
@@ -1598,6 +1603,11 @@ CoreDeviceTickResult CoreScheduler::advance_devices(std::uint32_t cycles) {
       scanline_observer_.completed(scanline_observer_.context, ppu_.vcount());
     }
 
+    if (ppu_.line_cycle() == PpuTiming::kHblankFlagCycles &&
+        ppu_.vcount() < PpuTiming::kVisibleLines) {
+      ppu_.latch_text_tiles(memory_);
+    }
+
     // OBJ evaluation prepares the next visible line before HBlank writes.
     if (ppu_.line_cycle() == PpuTiming::kVisibleCycles &&
         (ppu_.vcount() < PpuTiming::kVisibleLines - 1 ||
@@ -2426,6 +2436,12 @@ void CoreScheduler::finish_interrupt_wait_after_irq() {
   if ((flags & *frame.interrupt_mask) == 0) return;
   (void)memory_.write16(BiosHleConstants::kInterruptCheckFlags, flags & ~*frame.interrupt_mask);
   if (frame.restore_irq_disable) (void)cpu_.set_cpsr(cpu_.cpsr() | 0x80U);
+  // The IntrWait estimate includes one IRQ acceptance. The idle path
+  // spent these cycles before dispatch. Leave cartridge refill in the
+  // remainder. Unrelated IRQs cannot complete the wait.
+  if (frame.remaining_cycles >= kAutoIrqLatencyCycles) {
+    frame.remaining_cycles -= kAutoIrqLatencyCycles;
+  }
   frame.interrupt_mask.reset();
   frame.restore_irq_disable = false;
 }
@@ -2480,35 +2496,34 @@ std::optional<CoreSchedulerStepResult> CoreScheduler::advance_hle_work() {
     }
     return result(idle + 1, irq);
   }
+  if (hle_work_frames_.back().interrupt_mask) {
+    // Only the guest IRQ handler can acknowledge a BIOS wait. Pay the
+    // acceptance delay before handler dispatch, even on an unrelated wake.
+    std::uint32_t idle_cycles = 0;
+    do {
+      if (interrupts_.irq_line_active() && !cpu_.irq_disabled()) {
+        merge_device_ticks(devices, advance_devices(kAutoIrqLatencyCycles));
+        idle_cycles += kAutoIrqLatencyCycles;
+        if (service_pending_irq()) {
+          reset_auto_irq_latency();
+          return result(idle_cycles, true);
+        }
+      }
+      auto cycles = std::min(intr_wait_batch_cycles(interrupts_.interrupt_enable()),
+          static_cast<std::uint32_t>(PpuTiming::kCyclesPerFrame -
+                                     scheduler_cycles_ % PpuTiming::kCyclesPerFrame));
+      merge_device_ticks(devices, advance_devices(cycles));
+      idle_cycles += cycles;
+    } while (scheduler_cycles_ / PpuTiming::kCyclesPerFrame == frame_before_dma);
+    return result(idle_cycles, false);
+  }
+
   if (interrupts_.irq_line_active() && !cpu_.irq_disabled()) {
     update_auto_irq_latency(0);
     if (auto_irq_ready() && service_pending_irq()) {
       reset_auto_irq_latency();
       return result(0, true);
     }
-  }
-
-  if (hle_work_frames_.back().interrupt_mask) {
-    // Only the guest IRQ handler can acknowledge a BIOS wait. Yield on an
-    // interrupt or host frame, even if the cartridge never enables its source.
-    if (service_pending_irq()) {
-      reset_auto_irq_latency();
-      return result(0, true);
-    }
-    std::uint32_t idle_cycles = 0;
-    do {
-      auto cycles = std::min(intr_wait_batch_cycles(interrupts_.interrupt_enable()),
-          static_cast<std::uint32_t>(PpuTiming::kCyclesPerFrame -
-                                     scheduler_cycles_ % PpuTiming::kCyclesPerFrame));
-      merge_device_ticks(devices, advance_devices(cycles));
-      idle_cycles += cycles;
-      // The CPU was halted. No in-flight instruction delays IRQ acceptance.
-      if (service_pending_irq()) {
-        reset_auto_irq_latency();
-        return result(idle_cycles, true);
-      }
-    } while (scheduler_cycles_ / PpuTiming::kCyclesPerFrame == frame_before_dma);
-    return result(idle_cycles, false);
   }
 
   const auto frame_remaining = static_cast<std::uint32_t>(
@@ -3534,6 +3549,18 @@ CoreSchedulerFetchStepResult CoreScheduler::step_from_pc() {
       }
     }
     refill_prefetch_after_step(fetch_address, 2, step, extra_refill_cycles);
+    if (has_waitcnt && !waitcnt_->prefetch_enabled() &&
+        step.cpu_step.elapsed_cycles > 1U &&
+        Arm7tdmi::can_decode_thumb_alu(instruction.value())) {
+      // GBATEK Prefetch Disable Bug: an internal cycle from a register shift
+      // breaks the cartridge sequential fetch. Multiplication is accounted for
+      // by thumb_rom_multiply_elapsed_override already.
+      const auto op = Arm7tdmi::decode_thumb_alu(instruction.value()).opcode;
+      if (op == ThumbAluOpcode::lsl || op == ThumbAluOpcode::lsr ||
+          op == ThumbAluOpcode::asr || op == ThumbAluOpcode::ror) {
+        reset_fetch_timing_sequence();
+      }
+    }
   } else {
     reset_fetch_timing_sequence();
     if (!pc_change_irq_serviced && seed_prefetch_after_branch_exchange) {

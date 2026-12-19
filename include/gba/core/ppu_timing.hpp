@@ -44,6 +44,7 @@ class PpuTiming {
     std::array<std::uint16_t, 0x2BU> lcd_control{};
     std::uint8_t vertical_window_mask = 0;
     std::array<std::uint8_t, 3> layer_enables{};
+    TextFetchState text{};
     std::optional<MemoryBus::Oam> evaluated_oam;
     AffineOrigins affine_origins{};
     std::uint8_t mosaic_row = 0;
@@ -62,6 +63,7 @@ class PpuTiming {
   [[nodiscard]] const MemoryBus::Oam* evaluated_oam() const {
     return evaluated_oam_ ? &*evaluated_oam_ : nullptr;
   }
+  void latch_text_tiles(const MemoryBus& memory);
   void latch_oam(const MemoryBus::Oam& oam) { evaluated_oam_ = oam; }
   PpuTickEvents tick(std::uint32_t cycles, InterruptController& interrupts);
 
@@ -91,6 +93,7 @@ class PpuTiming {
   std::array<std::uint16_t, 0x2BU> lcd_control_;
   std::uint8_t vertical_window_mask_;
   std::array<std::uint8_t, 3> layer_enables_{};
+  TextFetchState text_{};
   std::optional<MemoryBus::Oam> evaluated_oam_;
 
   AffineOrigins affine_origins_{};

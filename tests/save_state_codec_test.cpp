@@ -183,6 +183,12 @@ void cartridge_clock_test() {
   auto encoded = SaveStateCodec::encode(*source);
   expect(SaveStateCodec::decode_into(*restored, encoded).status == SaveStateDecodeStatus::ok &&
              restored->state_hash() == source->state_hash(), "restore within a serial read");
+  for (auto version : {11U, 12U}) {
+    auto legacy = encoded;
+    legacy[4] = static_cast<std::uint8_t>(version);
+    expect(SaveStateCodec::decode_into(*restored, legacy).status == SaveStateDecodeStatus::ok &&
+               restored->state_hash() == source->state_hash(), "legacy RTC transfer replays");
+  }
   auto broken = encoded;
   broken.back() ^= 1;
   const auto before = restored->state_hash();
@@ -326,6 +332,70 @@ void window_latch_test() {
   expect(target->ppu().scanline_render_control().vertical_window_mask == 2,
          "v6 derives a window that stayed open across frame wrap");
 }
+void late_text_enable_test() {
+  using namespace gba::core;
+  auto source = std::make_unique<CoreSession>();
+  auto restored = std::make_unique<CoreSession>();
+  auto& bus = source->memory();
+  auto& ppu = source->ppu();
+  constexpr auto line = PpuTiming::kCyclesPerLine;
+  constexpr auto blank = PpuTiming::kHblankFlagCycles;
+  constexpr auto display = 0x04000000U;
+  // Distinguish the final fetched tile from the first and last visible
+  // tiles. The right-edge prefetch uses bank 1 and a horizontal flip.
+  expect(ppu.write_lcd_control(display, 0x100) &&
+             ppu.write_lcd_control(display + 8, 0x100) &&
+             bus.write16(0x06000800 + 30 * 2, 0x1401) &&
+             bus.write32(0x06000020 + 2 * 4, 0x11112222) &&
+             bus.write32(0x06000000 + 4 * 4, 0x33333333) &&
+             bus.write16(0x05000006, 3) && bus.write16(0x05000022, 1) &&
+             bus.write16(0x05000024, 2), "seed distinct text rows");
+  (void)source->scheduler().advance_devices(2 * line + blank);
+  expect(ppu.write_lcd_control(display, 0), "gate text during HBlank");
+  // The retained data survives a VRAM overwrite, but palette changes are live.
+  expect(bus.write32(0x06000020 + 2 * 4, 0) && bus.write16(0x05000022, 7),
+         "overwrite tile and recolor its indices");
+  (void)source->scheduler().advance_devices(2 * line - blank + 47);
+  expect(ppu.write_lcd_control(display, 0x100), "late enable misses map slot");
+  const auto pending = SaveStateCodec::encode(*source);
+  expect(SaveStateCodec::decode_into(*restored, pending).status == SaveStateDecodeStatus::ok &&
+             source->state_hash() == restored->state_hash(), "restore pending fetch and gate");
+  const auto before = restored->state_hash();
+  for (int trial = 0; trial < 4; ++trial) {
+    auto bad = pending;
+    if (trial == 0) bad[4] = 12;
+    if (trial == 1) bad.pop_back();
+    if (trial == 2) bad.at(bad.size() - 40) = 48;  // future enable
+    if (trial == 3) bad.back() ^= 1;
+    expect(SaveStateCodec::decode_into(*restored, bad).status != SaveStateDecodeStatus::ok &&
+               restored->state_hash() == before, "invalid fetch history rejected atomically");
+  }
+  for (auto* machine : {source.get(), restored.get()}) {
+    (void)machine->scheduler().advance_devices(PpuTiming::kVisibleCycles - 47);
+    PpuRenderer renderer;
+    auto control = machine->ppu().scanline_render_control();
+    const auto render = [&] {
+      (void)renderer.render_scanline(machine->memory(), control, 4);
+      return renderer.framebuffer().data() + 4 * PpuRenderer::kScreenWidth;
+    };
+    const auto* row = render();
+    expect(row[0] == 0 && row[1] == 0 && row[2] == 7 && row[3] == 7 &&
+               row[4] == 2 && row[7] == 2 && row[8] == 3,
+           "gate hides two dots, retained tile ends at next map fetch");
+    control.text.enabled_at[0] = 31;
+    expect(render()[0] == 3, "enable before first map slot fetches current tile");
+    control.text.enabled_at[0] = 37;
+    control.bg_scroll_x[0] = 3;
+    row = render();
+    expect(row[0] == 7 && row[1] == 2 && row[4] == 2 && row[5] == 3,
+           "fine scroll changes both tile column and next map slot");
+    (void)machine->scheduler().advance_devices(line - PpuTiming::kVisibleCycles);
+    expect(machine->ppu().scanline_render_control().text.enabled_at[0] == 0,
+           "enable delay expires on the next line");
+  }
+  expect(source->state_hash() == restored->state_hash(), "late text replay is deterministic");
+}
+
 void display_history_snapshot_test() {
   using namespace gba::core;
   auto source = std::make_unique<CoreSession>();
@@ -421,6 +491,7 @@ int main() {
   eeprom_dma_round_trip();
   cartridge_clock_test();
   display_history_snapshot_test();
+  late_text_enable_test();
   interrupt_wait_snapshot_test();
   wave_integrity_test();
   window_latch_test();

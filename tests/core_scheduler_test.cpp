@@ -785,6 +785,28 @@ int main() {
   WaitStateControl waitcnt;
   waitcnt.write_control(WaitStateControl::kStandardGamePakSetting);
   CoreScheduler timed_scheduler(cpu, memory, interrupts, timers, dma, ppu, apu, waitcnt);
+  for (const auto instruction : {0x409AU, 0x40DAU, 0x411AU, 0x41DAU, 0x431AU}) {
+    cpu.reset();
+    memory.reset();
+    timed_scheduler.reset_scheduler_cycles();
+    waitcnt.write_control(0);
+    std::vector<std::uint8_t> shift_rom(16);
+    write_rom_halfword(shift_rom, 0, instruction);
+    write_rom_halfword(shift_rom, 2, kThumbMovR2Imm3);
+    expect(memory.load_game_pak_rom(shift_rom) && cpu.set_cpsr(kThumbStateSupervisor),
+           "prepare Thumb register shift and ORR control in cartridge ROM");
+    cpu.set_register(Arm7tdmi::kPc, kGamePakProgramBase);
+    const auto operation = timed_scheduler.step_from_pc();
+    const auto following = timed_scheduler.step_from_pc();
+    const bool shift = instruction != 0x431AU;
+    expect(operation.step.has_value() &&
+               operation.step->cpu_step.elapsed_cycles == (shift ? 2U : 1U) &&
+               following.fetch_sequential == !shift &&
+               following.fetch_cycles == (shift ? 4U : 2U),
+           "with prefetch off only the register shift breaks the sequential ROM fetch");
+  }
+  timed_scheduler.reset_scheduler_cycles();
+  waitcnt.write_control(WaitStateControl::kStandardGamePakSetting);
   cpu.reset();
   memory.reset();
   timers.reset();

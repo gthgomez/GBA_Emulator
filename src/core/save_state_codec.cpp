@@ -612,7 +612,7 @@ bool parse_extensions(Reader& reader, PpuTiming::State& ppu, MemoryBus::State& m
                       std::uint32_t version) {
   if (reader.at_end()) return true;
   std::uint8_t flags = 0;
-  const unsigned allowed = version >= 12 ? 31 : version >= 11 ? 15 : 7;
+  const unsigned allowed = version >= 13 ? 63 : version >= 12 ? 31 : version >= 11 ? 15 : 7;
   if (!reader.read_u8(flags) || flags == 0 || flags > allowed) return false;
   if ((flags & 1U) && !reader.read_fixed(ppu.layer_enables.data(), ppu.layer_enables.size())) return false;
   if (flags & 2U) {
@@ -641,6 +641,15 @@ bool parse_extensions(Reader& reader, PpuTiming::State& ppu, MemoryBus::State& m
         !reader.read_u32(memory.eeprom.busy_cycles)) return false;
     if (block != 0xFFFF) memory.eeprom.read_block = block;
     if (!memory.eeprom.active()) return false;
+  }
+  if (flags & 32U) {
+    for (auto& cycle : ppu.text.enabled_at) {
+      if (!reader.read_u16(cycle)) return false;
+    }
+    for (auto& tile : ppu.text.tile) {
+      if (!reader.read_fixed(tile.data(), tile.size())) return false;
+    }
+    if (!ppu.text.active()) return false;
   }
   return true;
 }
@@ -955,10 +964,11 @@ std::vector<std::uint8_t> SaveStateCodec::encode(const CoreSession& session) {
   // With no clock or display history, the historical payload layout is unchanged.
   const bool layers = ppu.layer_enables != decltype(ppu.layer_enables){};
   const bool affine = ppu.mosaic_row != 0 || ppu.affine_origins != PpuTiming::AffineOrigins{};
-  if (layers || ppu.evaluated_oam || affine || memory->rtc || memory->eeprom.active()) {
+  const bool text = ppu.text.active();
+  if (layers || ppu.evaluated_oam || affine || memory->rtc || memory->eeprom.active() || text) {
     write_u8(out, (layers ? 1U : 0U) | (ppu.evaluated_oam ? 2U : 0U) |
                   (affine ? 4U : 0U) | (memory->rtc ? 8U : 0U) |
-                  (memory->eeprom.active() ? 16U : 0U));
+                  (memory->eeprom.active() ? 16U : 0U) | (text ? 32U : 0U));
     if (layers) write_fixed(out, ppu.layer_enables.data(), ppu.layer_enables.size());
     if (ppu.evaluated_oam) write_fixed(out, ppu.evaluated_oam->data(), ppu.evaluated_oam->size());
     if (affine) {
@@ -981,6 +991,10 @@ std::vector<std::uint8_t> SaveStateCodec::encode(const CoreSession& session) {
       write_bool(out, memory->eeprom.wide_address);
       write_u16(out, memory->eeprom.read_block.value_or(0xFFFF));
       write_u32(out, memory->eeprom.busy_cycles);
+    }
+    if (text) {
+      for (const auto cycle : ppu.text.enabled_at) write_u16(out, cycle);
+      for (const auto& tile : ppu.text.tile) write_fixed(out, tile.data(), tile.size());
     }
   }
   return out;
