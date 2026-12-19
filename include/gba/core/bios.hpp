@@ -48,8 +48,9 @@ struct BiosHleConstants {
   static constexpr std::uint32_t kIrqChainedPostReturnDispatchCycles = 26;
   static constexpr std::uint32_t kIrqReentryDispatchCycles = 29;
   static constexpr std::uint32_t kIrqReturnCycles = 3;
-  static constexpr std::uint32_t kIntrWaitReturnCycles = 57;
-  static constexpr std::uint32_t kVBlankIntrWaitReturnCycles = 515;
+  // SWI 05 sets the arguments and falls through to SWI 04. Both resume
+  // through the same path. This is an HLE estimate, including return.
+  static constexpr std::uint32_t kIntrWaitReturnCycles = 58;
 };
 
 struct BiosIrqDispatchTiming {

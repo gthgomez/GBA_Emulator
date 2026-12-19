@@ -372,6 +372,41 @@ int main() {
              timer_wake.step->devices.last_direct_sound.fifo_a.sample == 1,
          "Halt wake reports the FIFO sample produced by the timer that woke the CPU");
 
+  // A DMA just before the LDM opcode fetch and one during its wait states
+  // drive different values on an unmapped data read. Keep the bus timing
+  // observable independently of any guest compiler or IRQ handler.
+  for (unsigned until_hblank : {2U, 6U, 20U}) {
+    auto machine = std::make_unique<CoreSession>();
+    machine->configure_for_game_boot();
+    auto& memory = machine->memory();
+    std::vector<std::uint8_t> program(256);
+    write_word(program, 0, 0xCA082000);  // movs r0,#0; ldmia r2!,{r3}
+    write_word(program, 4, 0x215A46C0);  // nop; movs r1,#0x5a
+    expect(memory.load_game_pak_rom(program), "load DMA open-bus probe");
+    expect(machine->cpu().set_cpsr(0x30), "enter Thumb for DMA open-bus probe");
+    machine->cpu().set_register(2, 0x10000000);
+    machine->cpu().set_register(Arm7tdmi::kPc, kProgramBase);
+    expect(memory.write32(0x03000100, 0x12345678), "seed HBlank DMA source");
+    machine->dma().write_source(3, 0x03000100);
+    machine->dma().write_destination(3, 0x03000200);
+    machine->dma().write_word_count(3, 1);
+    machine->dma().write_control(3, 0xA400);
+    (void)machine->scheduler().advance_devices(PpuTiming::kHblankFlagCycles - until_hblank);
+    const auto mov = machine->step();
+    expect(mov.step && mov.fetch_cycles == 4, "first ROM fetch uses default N waits");
+    const auto ldm = machine->step();
+    expect(ldm.step && ldm.fetch_sequential == (until_hblank != 2) &&
+               ldm.fetch_cycles == (until_hblank == 2 ? 4U : 2U),
+           "DMA between opcodes interrupts an unbuffered sequential fetch");
+    expect(machine->cpu().register_value(2) == 0x10000004 &&
+               machine->cpu().register_value(3) ==
+                   (until_hblank == 6 ? 0x12345678U : 0x215A215AU),
+           "only an intervening DMA drives the unmapped Thumb block load");
+    expect(memory.read32(0x03000200).value_or(0) ==
+               (until_hblank == 20 ? 0U : 0x12345678U),
+           "HBlank DMA actually copied the source in both transfer cases");
+  }
+
   auto div_hle = std::make_unique<CoreSession>();
   div_hle->bios().set_mode(BiosExecutionMode::hle);
   std::vector<std::uint8_t> swi_rom(256);

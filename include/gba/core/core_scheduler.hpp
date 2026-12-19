@@ -246,6 +246,7 @@ class CoreScheduler {
   void refill_prefetch_after_step(std::uint32_t fetch_address, std::uint8_t width_bytes,
                                   const CoreSchedulerStepResult& step,
                                   std::uint32_t extra_refill_cycles = 0);
+  void begin_instruction_fetch();
   void reset_fetch_timing_sequence();
   // Fast path shared by the duplicate simple-instruction blocks inside
   // step_arm_from_pc: executes the instruction, advances devices, and

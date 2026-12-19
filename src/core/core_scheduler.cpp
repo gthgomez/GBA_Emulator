@@ -2351,6 +2351,19 @@ void CoreScheduler::refill_prefetch_after_step(std::uint32_t fetch_address,
   prefetch_buffer_halfwords_ = static_cast<std::uint8_t>(capped);
 }
 
+void CoreScheduler::begin_instruction_fetch() {
+  // An opcode fetch supersedes a previous DMA bus value. Invalidate before
+  // charging fetch waits so a DMA that wins the bus *during* this fetch
+  // can still drive the following data phase (e.g. an unmapped Thumb LDM).
+  if (!memory_.open_bus_latch().has_value()) return;
+  memory_.clear_open_bus_latch();
+  // DMA interrupted the CPU's sequential stream. A running cartridge
+  // prefetcher has its own stream and can supply buffered instructions.
+  if (waitcnt_ != nullptr && !waitcnt_->prefetch_enabled()) {
+    reset_fetch_timing_sequence();
+  }
+}
+
 void CoreScheduler::reset_fetch_timing_sequence() {
   last_fetch_address_.reset();
   last_fetch_width_bytes_.reset();
@@ -2755,8 +2768,7 @@ ArmStepResult CoreScheduler::execute_hle_swi(BiosSwiCall call,
       const auto mask = static_cast<std::uint16_t>(cpu_.register_value(1));
       const auto flags = memory_.read16(BiosHleConstants::kInterruptCheckFlags).value();
       const bool discard = cpu_.register_value(0) != 0;
-      const auto return_cycles = vblank ? BiosHleConstants::kVBlankIntrWaitReturnCycles
-                                        : BiosHleConstants::kIntrWaitReturnCycles;
+      constexpr auto return_cycles = BiosHleConstants::kIntrWaitReturnCycles;
       interrupts_.set_master_enabled(true);
       if (flags & mask) {
         (void)memory_.write16(BiosHleConstants::kInterruptCheckFlags, flags & ~mask);
@@ -3142,6 +3154,7 @@ CoreSchedulerFetchStepResult CoreScheduler::step_arm_from_pc() {
             true, false, false, false, false, false, 0, false};
   }
 
+  begin_instruction_fetch();
   DmaRunResult fetch_immediate_dma{0, 0, false, 0};
 
   if (waitcnt_ == nullptr &&
@@ -3330,6 +3343,7 @@ CoreSchedulerFetchStepResult CoreScheduler::step_from_pc() {
             0, true, false, false, false, false, false, 0, false};
   }
 
+  begin_instruction_fetch();
   if (waitcnt_ == nullptr && !suppress_next_thumb_prefetch_execute_bubble_ &&
       !previous_thumb_internal_load_ &&
       simple_thumb_alu_without_pc_write(instruction.value()) &&
