@@ -18,6 +18,17 @@ permissions:
 
 jobs:
   conformance:
+    name: Hardware checks (${{ matrix.fixture }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - fixture: aac98dc
+            revision: aac98dca785eaec3932af217aa658275737a8ed8
+            rom_sha256: 073ac37db89b791a589ec93853074043b31d0c931f43f4a69afa7319248ec8bb
+          - fixture: e694203
+            revision: e6942030d25ffe3ba76c72b73a86da073ec857cc
+            rom_sha256: 446757bc15ec7a5379be3bf443580941e54d584bbda47d2453a264d6be2120ed
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -27,7 +38,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: mgba-emu/suite
-          ref: aac98dca785eaec3932af217aa658275737a8ed8
+          ref: ${{ matrix.revision }}
           path: external/test-suites/mgba-suite
           persist-credentials: false
       - name: Build the pinned public ROM from source
@@ -42,12 +53,13 @@ jobs:
           test -s suite.gba
           test -s suite.elf
           test -s LICENSE
+          printf '%s  suite.gba\n' '${{ matrix.rom_sha256 }}' | sha256sum --strict --check
           sha256sum suite.gba suite.elf LICENSE > SHA256SUMS
           sha256sum --check SHA256SUMS
       - name: Preserve the pinned public fixture and its matching symbols
         uses: actions/upload-artifact@v7
         with:
-          name: mgba-suite-aac98dc-${{ github.run_id }}
+          name: mgba-suite-${{ matrix.fixture }}-${{ github.run_id }}
           if-no-files-found: error
           path: |
             build/test-suite-build/mgba-suite/suite.gba
@@ -78,5 +90,5 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: public-conformance-${{ github.sha }}
+          name: public-conformance-${{ matrix.fixture }}-${{ github.sha }}
           path: build/test-results/

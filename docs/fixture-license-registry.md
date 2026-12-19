@@ -54,3 +54,7 @@ added. The admission record must include:
 - Whether legal counsel review is required before public release or distribution.
 
 The default test path remains source-owned byte arrays inside C++ verifier code.
+
+### Second public suite control
+
+The [newer source](https://github.com/mgba-emu/suite/tree/e6942030d25ffe3ba76c72b73a86da073ec857cc) is distributed under the same MIT license as aac98dc. The diff changes five C files and introduces no binary assets. Both source pins are built with the same digest-pinned, network-disabled devkitARM image. The workflow checks the generated cartridge against an independently recorded SHA-256, retains the license with the generated public fixture and symbols, and runs identical strict gates. Neither lane uses a personal cartridge or a BIOS image.
