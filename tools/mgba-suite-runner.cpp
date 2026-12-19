@@ -941,6 +941,7 @@ gba::core::CoreSchedulerRunResult run_with_last_step(gba::core::CoreSession& ses
   std::int32_t previous_active_subtest = read_u16_or(session.memory(), 0x030000B0U, -1);
   constexpr std::uint32_t kUntilOutputGraceSteps = 4096;
   bool until_output_seen = false;
+  std::size_t checked_output = 0;
   std::uint32_t until_output_grace_remaining = 0;
   for (std::uint32_t index = 0; index < max_steps; ++index) {
     while (next_event < events.size() && events.at(next_event).step == index) {
@@ -1126,12 +1127,22 @@ gba::core::CoreSchedulerRunResult run_with_last_step(gba::core::CoreSession& ses
       break;
     }
 
-    if (!until_output.empty() && !until_output_seen &&
-        session.memory().debug_output().find(until_output) != std::string::npos) {
-      runner_stop.reason = "until_output";
-      runner_stop.until_output_matched = true;
-      until_output_seen = true;
-      until_output_grace_remaining = kUntilOutputGraceSteps;
+    if (!until_output.empty() && !until_output_seen) {
+      const auto& output = session.memory().debug_output_view();
+      if (output.size() != checked_output) {
+        // The guest appends bytes. Include a partial match from the preceding
+        // instruction, and restart if the log was cleared.
+        const auto overlap = until_output.size() - 1;
+        const auto start = checked_output <= output.size() && checked_output > overlap
+                               ? checked_output - overlap : 0;
+        checked_output = output.size();
+        if (output.find(until_output, start) != std::string::npos) {
+          runner_stop.reason = "until_output";
+          runner_stop.until_output_matched = true;
+          until_output_seen = true;
+          until_output_grace_remaining = kUntilOutputGraceSteps;
+        }
+      }
     }
     if (until_output_seen) {
       if (until_output_grace_remaining == 0) {

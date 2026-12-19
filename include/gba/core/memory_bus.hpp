@@ -312,6 +312,7 @@ class MemoryBus {
                                           const std::vector<std::uint8_t>& data);
   [[nodiscard]] std::vector<std::uint8_t> export_game_pak_save() const;
   [[nodiscard]] std::string debug_output() const;
+  [[nodiscard]] const std::string& debug_output_view() const { return debug_output_; }
   void clear_debug_output();
   [[nodiscard]] std::uint64_t state_hash() const;
   [[nodiscard]] State save_state() const;
