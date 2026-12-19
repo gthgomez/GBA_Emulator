@@ -321,6 +321,10 @@ std::optional<std::uint8_t> MemoryBus::read8(std::uint32_t address) const {
       }
       return 0;
     case Region::game_pak_rom:
+      if (rtc_ && rtc_->readable && info.offset >= 0xC4 && info.offset <= 0xC9) {
+        const auto half = read16(address & ~1U);
+        return static_cast<std::uint8_t>(half.value_or(0) >> ((address & 1U) * 8));
+      }
       if (rom_bytes().empty()) {
         return std::nullopt;
       }
@@ -392,6 +396,11 @@ std::optional<std::uint16_t> MemoryBus::read16(std::uint32_t address) const {
     case Region::game_pak_rom: {
       if (rom_bytes().empty()) {
         return std::nullopt;
+      }
+      if (rtc_ && rtc_->readable) {
+        if (info.offset == 0xC4) return rtc_->pins;
+        if (info.offset == 0xC6) return rtc_->direction;
+        if (info.offset == 0xC8) return rtc_->readable;
       }
       if (info.offset + 1 >= rom_bytes().size()) {
         break;
@@ -485,6 +494,9 @@ std::optional<std::uint32_t> MemoryBus::read32(std::uint32_t address) const {
       if (rom_bytes().empty()) {
         return std::nullopt;
       }
+      if (rtc_ && rtc_->readable && (info.offset == 0xC4 || info.offset == 0xC8)) {
+        break;  // Read each byte through the GPIO overlay below.
+      }
       if (info.offset + 3 >= rom_bytes().size()) {
         break;
       }
@@ -529,11 +541,14 @@ bool MemoryBus::load_game_pak_rom(const std::vector<std::uint8_t>& data) {
   }
 
   game_pak_rom_ = std::make_shared<const std::vector<std::uint8_t>>(data);
+  rtc_.reset();
+  if (contains_ascii_marker(data, "SIIRTC_V")) rtc_.emplace();
   return true;
 }
 
 void MemoryBus::clear_game_pak_rom() {
   game_pak_rom_.reset();
+  rtc_.reset();
 }
 
 bool MemoryBus::has_game_pak_rom() const {
@@ -746,6 +761,23 @@ std::uint64_t MemoryBus::state_hash() const {
   hasher.add_bytes(game_pak_save_);
   hasher.add_bytes(mgba_debug_string_);
   hasher.add_bytes(debug_output_);
+  if (rtc_) {
+    // Preserve legacy hashes when migrating a ROM that had no RTC snapshot.
+    const CartridgeRtc initial{};
+    const auto& r = *rtc_;
+    if (r.calendar != initial.calendar || r.fraction || r.control != initial.control ||
+        r.readable || r.direction || r.pins || r.command || r.bits || r.transfer != initial.transfer) {
+      hasher.add_bytes(r.calendar);
+      hasher.add_u32(r.fraction);
+      hasher.add_u8(r.control);
+      hasher.add_u8(r.readable);
+      hasher.add_u8(r.direction);
+      hasher.add_u8(r.pins);
+      hasher.add_u8(r.command);
+      hasher.add_u8(r.bits);
+      hasher.add_bytes(r.transfer);
+    }
+  }
   return hasher.value();
 }
 
@@ -771,6 +803,7 @@ void MemoryBus::save_state_into(State& state) const {
   state.open_bus_latch_valid = open_bus_latch_valid_;
   state.mgba_debug_string = mgba_debug_string_;
   state.debug_output = debug_output_;
+  state.rtc = rtc_;
 }
 
 bool MemoryBus::load_state(const State& state) {
@@ -798,6 +831,11 @@ bool MemoryBus::load_state(const State& state) {
       state.game_pak_rom.size() > kGamePakRomWindowSize) {
     return false;
   }
+
+  const bool has_rtc = contains_ascii_marker(state.game_pak_rom, "SIIRTC_V");
+  if (state.rtc && (!has_rtc || !state.rtc->valid())) return false;
+  rtc_ = state.rtc;
+  if (has_rtc && !rtc_) rtc_.emplace();  // v3-v10 snapshot.
 
   ewram_ = state.ewram;
   iwram_ = state.iwram;
@@ -896,6 +934,13 @@ bool MemoryBus::write8(std::uint32_t address, std::uint8_t value) {
 bool MemoryBus::write16(std::uint32_t address, std::uint16_t value) {
   const AddressInfo direct_info = classify(address);
   if (direct_info.region == Region::game_pak_rom) {
+    if (rtc_) {
+      switch (direct_info.offset) {
+        case 0xC4: rtc_->write_pins(value & 15); break;
+        case 0xC6: rtc_->direction = value & 15; break;
+        case 0xC8: rtc_->readable = value & 1; break;
+      }
+    }
     return has_game_pak_rom();
   }
   if (direct_info.region == Region::game_pak_save) {
@@ -963,6 +1008,9 @@ bool MemoryBus::write16(std::uint32_t address, std::uint16_t value) {
 bool MemoryBus::write32(std::uint32_t address, std::uint32_t value) {
   const AddressInfo direct_info = classify(address);
   if (direct_info.region == Region::game_pak_rom) {
+    if (rtc_ && (direct_info.offset == 0xC4 || direct_info.offset == 0xC8)) {
+      return write16(address, value & 0xFFFF) && write16(address + 2, value >> 16);
+    }
     return has_game_pak_rom();
   }
   if (direct_info.region == Region::game_pak_save) {

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "gba/core/cartridge_rtc.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -180,6 +182,7 @@ class MemoryBus {
     bool open_bus_latch_valid = false;
     std::array<std::uint8_t, 256> mgba_debug_string{};
     std::string debug_output;
+    std::optional<CartridgeRtc> rtc;
   };
 
   MemoryBus();
@@ -264,6 +267,10 @@ class MemoryBus {
   void clear_io_callbacks();
   [[nodiscard]] bool load_game_pak_rom(const std::vector<std::uint8_t>& data);
   void clear_game_pak_rom();
+  [[nodiscard]] bool has_cartridge_clock() const { return rtc_.has_value(); }
+  void advance_cartridge_clock(std::uint32_t cycles) {
+    if (rtc_) rtc_->advance(cycles);
+  }
   [[nodiscard]] bool has_game_pak_rom() const;
   [[nodiscard]] std::size_t game_pak_rom_size() const;
   [[nodiscard]] std::vector<std::uint8_t> export_game_pak_rom() const;
@@ -323,6 +330,7 @@ class MemoryBus {
   FlashCommandState flash_command_state_;
   bool flash_id_mode_;
   std::uint8_t flash_bank_;
+  std::optional<CartridgeRtc> rtc_;
   std::uint32_t open_bus_latch_;
   bool open_bus_latch_valid_;
   MemoryBusIoCallbacks io_callbacks_;

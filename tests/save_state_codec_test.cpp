@@ -14,6 +14,97 @@
 #include "test_helpers.hpp"
 
 namespace {
+void cartridge_clock_test() {
+  using namespace gba::core;
+  constexpr std::uint32_t data = 0x080000C4, direction = data + 2, enable = data + 4;
+  auto source = std::make_unique<CoreSession>();
+  auto restored = std::make_unique<CoreSession>();
+  auto& bus = source->memory();
+  std::vector<std::uint8_t> rom(256);
+  rom[0xC4] = 0xAB;
+  expect(bus.load_game_pak_rom(rom) && bus.write16(enable, 1) && bus.read16(data) == 0xAB,
+         "GPIO absent without clock signature");
+  for (char c : std::string_view("SIIRTC_V001")) rom.push_back(c);
+  expect(bus.load_game_pak_rom(rom) && bus.read16(data) == 0xAB,
+         "write-only GPIO initially exposes ROM bytes");
+
+  auto old = SaveStateCodec::encode(*source);
+  old.resize(old.size() - 25);  // Strip extension flags and 24-byte RTC.
+  const auto initial_hash = restored->state_hash();
+  expect(SaveStateCodec::decode_into(*restored, old).status == SaveStateDecodeStatus::corrupt_payload &&
+             restored->state_hash() == initial_hash, "v11 cannot omit its initial RTC extension");
+  old[4] = 10;
+  expect(SaveStateCodec::decode_into(*restored, old).status == SaveStateDecodeStatus::ok &&
+             restored->state_hash() == source->state_hash(),
+         "legacy clock cartridge migrates with the original hash");
+
+  auto send = [&](unsigned byte, bool msb_first) {
+    for (unsigned bit = 0; bit < 8; ++bit) {
+      const unsigned mask = 4 | (((byte >> (msb_first ? 7 - bit : bit)) & 1) << 1);
+      expect(bus.write16(data, mask) && bus.write16(data, mask | 1), "RTC clock writes");
+    }
+  };
+  auto command = [&](unsigned cmd) {
+    expect(bus.write16(enable, 1) && bus.write16(direction, 7) && bus.write16(data, 1) &&
+               bus.write16(data, 5), "RTC select");
+    send(cmd, true);
+    if (cmd & 1) expect(bus.write16(direction, 5), "RTC input");
+  };
+  auto receive = [&](MemoryBus& active) {
+    unsigned value = 0;
+    for (unsigned bit = 0; bit < 8; ++bit) {
+      expect(active.write16(data, 4) && active.write16(data, 4) && active.write16(data, 5),
+             "duplicate low write is not a new edge");
+      value |= ((active.read16(data).value() >> 1) & 1) << bit;
+    }
+    return value;
+  };
+  command(0x63);
+  expect(receive(bus) == 0x40, "24 hour clock with no power failure");
+  command(0x64);
+  for (unsigned n : {0x24, 0x02, 0x28, 3, 0x23, 0x59, 0x59}) send(n, false);
+  (void)source->scheduler().advance_devices(CartridgeRtc::kCyclesPerSecond - 1);
+  command(0x65);
+  expect(receive(bus) == 0x24 && receive(bus) == 2, "BCD date transferred LSB first");
+  auto encoded = SaveStateCodec::encode(*source);
+  expect(SaveStateCodec::decode_into(*restored, encoded).status == SaveStateDecodeStatus::ok &&
+             restored->state_hash() == source->state_hash(), "restore within a serial read");
+  auto broken = encoded;
+  broken.back() ^= 1;
+  const auto before = restored->state_hash();
+  expect(SaveStateCodec::decode_into(*restored, broken).status ==
+             SaveStateDecodeStatus::state_hash_mismatch && restored->state_hash() == before,
+         "corrupted clock transfer rejected atomically");
+  broken = encoded;
+  broken.at(encoded.size() - 23) = 13;
+  expect(SaveStateCodec::decode_into(*restored, broken).status ==
+             SaveStateDecodeStatus::restore_rejected && restored->state_hash() == before,
+         "invalid month rejected before clock can advance");
+  for (auto* machine : {source.get(), restored.get()}) {
+    (void)machine->scheduler().advance_devices(1);
+    for (unsigned n : {0x28, 3, 0xA3, 0x59, 0x59}) {
+      expect(receive(machine->memory()) == n, "response latched across midnight");
+    }
+  }
+  expect(source->state_hash() == restored->state_hash(), "same clock after snapshot replay");
+  command(0x65);
+  for (unsigned n : {0x24, 2, 0x29, 4, 0, 0, 0}) expect(receive(bus) == n, "leap day");
+  command(0x66);
+  for (unsigned n : {0x13, 0x37, 0x04}) send(n, false);
+  command(0x62);
+  send(0, false);
+  command(0x67);
+  expect(receive(bus) == 0x81 && receive(bus) == 0x37 && receive(bus) == 4,
+         "12-hour PM transfer");
+  command(0x66);
+  for (unsigned n : {0x0A, 0x42, 0}) send(n, false);
+  command(0x67);
+  expect(receive(bus) == 0x81 && receive(bus) == 0x37, "invalid BCD rejected atomically");
+  command(0x60);
+  command(0x63);
+  expect(receive(bus) == 0, "force reset restores control defaults");
+}
+
 void wave_integrity_test() {
   using namespace gba::core;
   auto source = std::make_unique<CoreSession>();
@@ -204,6 +295,7 @@ void interrupt_wait_snapshot_test() {
 }  // namespace
 
 int main() {
+  cartridge_clock_test();
   display_history_snapshot_test();
   interrupt_wait_snapshot_test();
   wave_integrity_test();

@@ -1755,6 +1755,7 @@ CoreDeviceTickResult CoreScheduler::advance_devices(std::uint32_t cycles) {
     }
     elapsed += interval;
   }
+  memory_.advance_cartridge_clock(cycles + total_dma_result.bus_cycles);
   scheduler_cycles_ += cycles + total_dma_result.bus_cycles;
   const std::uint32_t total_visible_cycles = cycles + total_dma_result.bus_cycles;
   if (total_visible_cycles != 0) {
