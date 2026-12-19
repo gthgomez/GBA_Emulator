@@ -246,6 +246,9 @@ class CoreScheduler {
   void refill_prefetch_after_step(std::uint32_t fetch_address, std::uint8_t width_bytes,
                                   const CoreSchedulerStepResult& step,
                                   std::uint32_t extra_refill_cycles = 0);
+  [[nodiscard]] CoreDeviceTickResult advance_devices_with_dma(std::uint32_t cycles);
+  void finish_device_ticks(std::uint32_t total_visible_cycles, bool irq_line_active_before,
+                           std::optional<std::uint64_t> first_timer_irq_cycle);
   void begin_instruction_fetch();
   void reset_fetch_timing_sequence();
   // Fast path shared by the duplicate simple-instruction blocks inside

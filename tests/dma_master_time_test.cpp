@@ -19,6 +19,46 @@ int main() {
 
   constexpr std::uint16_t kThumbNop = 0x46C0U;
 
+  // Compare one full raster interval (general scheduler) with short
+  // intervals between DMA edges. The latter must still deliver serial
+  // completion, timer 2 IRQs and timer 3 cascades, audio, and HBlank DMA.
+  {
+    auto session = std::make_unique<CoreSession>();
+    session->configure_for_game_boot();
+    session->apu().write_soundcnt_x(0x80);
+    session->timers().write_reload(2, 0xFF80);
+    session->timers().write_control(2, 0xC0);
+    session->timers().write_reload(3, 0xFFFE);
+    session->timers().write_control(3, 0x84);
+    session->interrupts().write_interrupt_enable(irq_bit(InterruptSource::timer2));
+    session->interrupts().write_ime(1);
+    expect(session->io().write16(0x04000128, 0x4081), "start eight-bit serial transfer");
+    expect(session->memory().write16(0x02000000, 0xBEEF), "seed HBlank source");
+    session->dma().write_source(0, 0x02000000);
+    session->dma().write_destination(0, 0x03000000);
+    session->dma().write_word_count(0, 1);
+    session->dma().write_control(0, 0xA000);
+    auto initial = std::make_unique<gba::core::CoreSessionState>();
+    session->save_state_into(*initial);
+    const auto whole = session->scheduler().advance_devices(PpuTiming::kHblankFlagCycles);
+    const auto expected = session->state_hash();
+    expect(whole.triggered_dma.channels_executed == 1 &&
+               session->interrupts().requested(InterruptSource::serial) &&
+               session->interrupts().requested(InterruptSource::timer2) &&
+               session->timers().overflow_count_at(3) != 0,
+           "whole interval exercises serial, timer, cascade and HBlank events");
+    session->load_state(*initial);
+    for (const auto edge : {PpuTiming::kVisibleCycles, PpuTiming::kHblankFlagCycles}) {
+      const auto before = edge - session->ppu().line_cycle() - 1U;
+      const auto short_tick = session->scheduler().advance_devices(before);
+      expect(short_tick.cycles == before && !short_tick.triggered_dma.channels_executed,
+             "no premature DMA on an interior interval");
+      (void)session->scheduler().advance_devices(1);
+    }
+    expect(session->state_hash() == expected,
+           "interior and raster-edge advances preserve complete machine state");
+  }
+
   // ==================================================================
   // Test 1 — HBlank DMA: scheduler includes bus_cycles; timer invariant
   //

@@ -18,6 +18,14 @@ namespace gba::core {
 
 namespace {
 
+constexpr std::uint32_t cycles_to_raster_edge(std::uint16_t line_cycle) {
+  const auto boundary =
+      line_cycle < PpuTiming::kVisibleCycles ? PpuTiming::kVisibleCycles
+      : line_cycle < PpuTiming::kHblankFlagCycles ? PpuTiming::kHblankFlagCycles
+                                                  : PpuTiming::kCyclesPerLine;
+  return boundary - line_cycle;
+}
+
 constexpr std::uint32_t kGamePakSequentialBoundary = 128U * 1024U;
 constexpr std::uint32_t kGamePakInlineLiteralWindowBytes = 256U;
 constexpr std::uint8_t kPrefetchBufferCapacityHalfwords = 8;
@@ -1459,6 +1467,25 @@ CoreScanlineObserver CoreScheduler::set_scanline_observer(CoreScanlineObserver o
 }
 
 CoreDeviceTickResult CoreScheduler::advance_devices(std::uint32_t cycles) {
+  // A CPU interval strictly inside one raster phase cannot trigger PPU
+  // delivery or blanking DMA. Only timers 0 and 1 can request FIFO DMA,
+  // and each can advance at most once per CPU clock, including cascades.
+  if (cycles && cycles < cycles_to_raster_edge(ppu_.line_cycle()) &&
+      !dma_.immediate_pending() && timers_.counter(0) + cycles < 0x10000U &&
+      timers_.counter(1) + cycles < 0x10000U) {
+    const bool irq_before = interrupts_.irq_line_active() && !cpu_.irq_disabled();
+    const auto timers = timers_.tick(cycles, interrupts_);
+    if (io_) io_->tick(cycles);
+    memory_.advance_cartridge_clock(cycles);
+    (void)ppu_.tick(cycles, interrupts_);
+    const auto audio = apu_.tick(cycles);
+    finish_device_ticks(cycles, irq_before, timers.first_irq_cycle);
+    return {cycles, audio};
+  }
+  return advance_devices_with_dma(cycles);
+}
+
+CoreDeviceTickResult CoreScheduler::advance_devices_with_dma(std::uint32_t cycles) {
   // A zero-length call can drain an immediate request whose startup delay
   // has already elapsed, without adding a CPU bus cycle.
   const bool ready_at_entry = dma_.immediate_pending() && dma_.cycles_until_immediate_ready() == 0;
@@ -1556,13 +1583,8 @@ CoreDeviceTickResult CoreScheduler::advance_devices(std::uint32_t cycles) {
   // register values that should be visible to the intervening scanlines.
   while (cpu_remaining != 0 || owner != no_channel) {
     const bool dma_interval = owner != no_channel;
-    const std::uint16_t line_cycle = ppu_.line_cycle();
-    const std::uint16_t boundary =
-        line_cycle < PpuTiming::kVisibleCycles ? PpuTiming::kVisibleCycles
-        : line_cycle < PpuTiming::kHblankFlagCycles ? PpuTiming::kHblankFlagCycles
-                                                   : PpuTiming::kCyclesPerLine;
-    std::uint32_t interval = std::min<std::uint32_t>(
-        dma_interval ? remaining[owner] : cpu_remaining, boundary - line_cycle);
+    std::uint32_t interval = std::min(
+        dma_interval ? remaining[owner] : cpu_remaining, cycles_to_raster_edge(ppu_.line_cycle()));
     // A FIFO request can change bus ownership at either audio timer edge.
     // At most one count elapses per CPU cycle, even in cascade mode.
     if (interval > 1 && apu_.master_enabled() &&
@@ -1653,8 +1675,16 @@ CoreDeviceTickResult CoreScheduler::advance_devices(std::uint32_t cycles) {
     }
     elapsed += interval;
   }
-  scheduler_cycles_ += cycles + total_dma_result.bus_cycles;
-  const std::uint32_t total_visible_cycles = cycles + total_dma_result.bus_cycles;
+  finish_device_ticks(cycles + total_dma_result.bus_cycles, irq_line_active_before,
+                      timer_tick.first_irq_cycle);
+  return {cycles, apu_frame_step, apu_timer_events, last_direct_sound,
+          triggered_dma_result, immediate_dma_result};
+}
+
+void CoreScheduler::finish_device_ticks(std::uint32_t total_visible_cycles,
+                                        bool irq_line_active_before,
+                                        std::optional<std::uint64_t> first_timer_irq_cycle) {
+  scheduler_cycles_ += total_visible_cycles;
   if (total_visible_cycles != 0) {
     timer_io_access_gap_cycles_ =
         std::numeric_limits<std::uint32_t>::max() - timer_io_access_gap_cycles_ <
@@ -1665,7 +1695,7 @@ CoreDeviceTickResult CoreScheduler::advance_devices(std::uint32_t cycles) {
   const bool irq_line_active_after =
       interrupts_.irq_line_active() && !cpu_.irq_disabled();
   // Combine IRQ cycle information from both the CPU interval and DMA time
-  const bool any_timer_irq = timer_tick.first_irq_cycle.has_value();
+  const bool any_timer_irq = first_timer_irq_cycle.has_value();
   if (irq_line_active_before || !any_timer_irq || !irq_line_active_after) {
     update_auto_irq_latency(total_visible_cycles);
   } else {
@@ -1707,19 +1737,17 @@ CoreDeviceTickResult CoreScheduler::advance_devices(std::uint32_t cycles) {
     hle_irq_return_latency_pending_ = false;
     // Use the earliest IRQ cycle from either the CPU interval or DMA time
     std::uint32_t event_cycle = total_visible_cycles;
-    if (timer_tick.first_irq_cycle.has_value()) {
+    if (first_timer_irq_cycle.has_value()) {
       // Timers::TickResult::first_irq_cycle is u64; clamp the min back into
       // the scheduler's u32 cycle domain.
       event_cycle = static_cast<std::uint32_t>(
-          std::min<std::uint64_t>(event_cycle, timer_tick.first_irq_cycle.value()));
+          std::min<std::uint64_t>(event_cycle, first_timer_irq_cycle.value()));
     }
     const std::uint32_t cycles_after_event = total_visible_cycles - event_cycle;
     if (cycles_after_event != 0) {
       update_auto_irq_latency(cycles_after_event);
     }
   }
-  return {cycles, apu_frame_step, apu_timer_events, last_direct_sound,
-          triggered_dma_result, immediate_dma_result};
 }
 
 DmaRunResult CoreScheduler::run_immediate_dma() {
