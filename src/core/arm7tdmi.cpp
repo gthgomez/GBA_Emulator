@@ -13,15 +13,15 @@ namespace {
 // complete without a data abort. Preserve raw bus rejection for debuggers
 // and loaders. A failed access anywhere else is still an execution error.
 [[nodiscard]] bool cpu_store8(MemoryBus& memory, std::uint32_t address, std::uint8_t value) {
-  return memory.write8(address, value) || MemoryBus::classify(address).region == Region::bios;
+  return memory.write8(address, value) || MemoryBus::region(address) == Region::bios;
 }
 
 [[nodiscard]] bool cpu_store16(MemoryBus& memory, std::uint32_t address, std::uint16_t value) {
-  return memory.write16(address, value) || MemoryBus::classify(address).region == Region::bios;
+  return memory.write16(address, value) || MemoryBus::region(address) == Region::bios;
 }
 
 [[nodiscard]] bool cpu_store32(MemoryBus& memory, std::uint32_t address, std::uint32_t value) {
-  return memory.write32(address, value) || MemoryBus::classify(address).region == Region::bios;
+  return memory.write32(address, value) || MemoryBus::region(address) == Region::bios;
 }
 
 struct ShifterResult {
@@ -648,10 +648,10 @@ constexpr std::uint32_t kMirroredOamThumbPrefetchSlowRomCycles = 6;
 [[nodiscard]] std::optional<std::uint32_t> iwram_single_transfer_cycles(
     std::uint32_t fetch_address, std::uint32_t data_address, AccessWidth width, bool load,
     const WaitStateControl& waitcnt) {
-  if (MemoryBus::classify(fetch_address).region != Region::iwram) {
+  if (MemoryBus::region(fetch_address) != Region::iwram) {
     return std::nullopt;
   }
-  const Region data_region = MemoryBus::classify(data_address).region;
+  const Region data_region = MemoryBus::region(data_address);
   // All IWRAM data widths cost one bus cycle. Wider transfers on other data
   // buses retain their existing estimator until separately validated.
   if (width != AccessWidth::byte && data_region != Region::iwram) {
@@ -678,7 +678,7 @@ constexpr std::uint32_t kMirroredOamThumbPrefetchSlowRomCycles = 6;
     return false;
   }
 
-  const Region data_region = MemoryBus::classify(address).region;
+  const Region data_region = MemoryBus::region(address);
   return data_region == Region::ewram || data_region == Region::iwram;
 }
 
@@ -815,7 +815,7 @@ mirrored_oam_cross_rom_block_load_elapsed_cycles(
     return true;
   }
 
-  const Region region = MemoryBus::classify(address).region;
+  const Region region = MemoryBus::region(address);
   if ((region == Region::io || region == Region::unknown || region == Region::bios) &&
       timing.nonsequential != 0 && timing.sequential != 0) {
     // A CPU load can resolve unused data from its pipeline even though the
@@ -850,7 +850,7 @@ mirrored_oam_cross_rom_block_load_elapsed_cycles(
     return 0;
   }
 
-  const Region data_region = MemoryBus::classify(data_address).region;
+  const Region data_region = MemoryBus::region(data_address);
   if (data_region != Region::ewram && data_region != Region::iwram) {
     return 0;
   }
@@ -874,7 +874,7 @@ mirrored_oam_cross_rom_block_load_elapsed_cycles(
     return 0;
   }
 
-  const Region data_region = MemoryBus::classify(data_address).region;
+  const Region data_region = MemoryBus::region(data_address);
   if (data_region != Region::ewram && data_region != Region::iwram) {
     return 0;
   }
@@ -901,13 +901,13 @@ mirrored_oam_cross_rom_block_load_elapsed_cycles(
   const bool load = ((instruction >> 20) & 0x1U) == 1;
   const bool byte_transfer = ((instruction >> 22) & 0x1U) == 1;
   return load && !byte_transfer &&
-         MemoryBus::classify(data_address).region == Region::game_pak_rom;
+         MemoryBus::region(data_address) == Region::game_pak_rom;
 }
 
 [[nodiscard]] bool thumb_word_load_from_game_pak_rom(
     const DecodedThumbMemoryTransferInstruction& decoded, std::uint32_t data_address) {
   return decoded.load && decoded.kind == ThumbMemoryTransferKind::word &&
-         MemoryBus::classify(data_address).region == Region::game_pak_rom;
+         MemoryBus::region(data_address) == Region::game_pak_rom;
 }
 
 [[nodiscard]] std::optional<std::uint32_t> read_arm_pipeline_open_bus_word(
@@ -918,7 +918,7 @@ mirrored_oam_cross_rom_block_load_elapsed_cycles(
 [[nodiscard]] std::optional<std::uint32_t> read_thumb_pipeline_open_bus_word(
     const MemoryBus& memory, std::uint32_t pc) {
   const std::uint32_t prefetch_address = pc + 4U;
-  switch (MemoryBus::classify(prefetch_address).region) {
+  switch (MemoryBus::region(prefetch_address)) {
     case Region::ewram:
     case Region::palette:
     case Region::vram:
@@ -3640,7 +3640,7 @@ ExecuteStatus Arm7tdmi::execute_arm(std::uint32_t instruction, MemoryBus& memory
       }
 
       const std::uint32_t halfword_address =
-          MemoryBus::classify(address).region == Region::game_pak_save ? address
+          MemoryBus::region(address) == Region::game_pak_save ? address
                                                                        : (address & ~0x1U);
       const std::optional<std::uint16_t> value =
           read16_or_arm_pipeline_open_bus(memory, halfword_address, registers_.at(kPc));
@@ -3663,7 +3663,7 @@ ExecuteStatus Arm7tdmi::execute_arm(std::uint32_t instruction, MemoryBus& memory
       return ExecuteStatus::unsupported;
     }
 
-    if (!cpu_store16(memory, MemoryBus::classify(address).region == Region::game_pak_save
+    if (!cpu_store16(memory, MemoryBus::region(address) == Region::game_pak_save
                             ? address
                             : (address & ~0x1U),
                         static_cast<std::uint16_t>(registers_.at(decoded.rd) & 0xFFFFU))) {

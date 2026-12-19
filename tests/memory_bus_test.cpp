@@ -154,6 +154,7 @@ int main() {
   static_assert(MemoryBus::classify(0x06018000).offset == 0x10000,
                 "stateless VRAM classification is available at compile time");
   for (const auto& test : classification_cases) {
+    expect(MemoryBus::region(test.address) == test.region, "region-only classification boundary");
     expect_address(MemoryBus::classify(test.address), test.region, test.offset,
                    test.writable, test.mirrored, "inline classification boundary");
   }

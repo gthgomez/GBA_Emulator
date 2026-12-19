@@ -196,46 +196,50 @@ class MemoryBus {
   MemoryBus();
 
   [[nodiscard]] static AddressInfo describe(std::uint32_t address);
-  // The same stateless classification, visible to the compiler in hot CPU,
-  // timing and bus paths. describe() remains an out-of-line compatibility
-  // entry point; both use this one mapping implementation.
+  // Timing and decoding often need just the region, without translating
+  // offsets or computing mirroring and access policy.
+  [[nodiscard]] static constexpr Region region(std::uint32_t address) {
+    constexpr Region banks[] = {
+        Region::bios, Region::bios, Region::ewram, Region::iwram,
+        Region::io, Region::palette, Region::vram, Region::oam,
+        Region::game_pak_rom, Region::game_pak_rom, Region::game_pak_rom, Region::game_pak_rom,
+        Region::game_pak_rom, Region::game_pak_rom, Region::game_pak_save, Region::game_pak_save};
+    const auto bank = address >> 24U;
+    if (bank >= 16 || (bank == 4 && (address & 0x00FFFFFFU) > 0x3FEU)) {
+      return Region::unknown;
+    }
+    return banks[bank];
+  }
+
   [[nodiscard]] static constexpr AddressInfo classify(std::uint32_t address) {
     const std::uint32_t offset = address & 0x00FFFFFFU;
-    switch (address >> 24U) {
-      case 0:
-      case 1:
+    switch (region(address)) {
+      case Region::bios:
         return {Region::bios, address, false, address > 0x00003FFFU};
-      case 2:
+      case Region::ewram:
         return {Region::ewram, offset & static_cast<std::uint32_t>(kEwramSize - 1U),
                 true, offset >= kEwramSize};
-      case 3:
+      case Region::iwram:
         return {Region::iwram, offset & static_cast<std::uint32_t>(kIwramSize - 1U),
                 true, offset >= kIwramSize};
-      case 4:
-        return offset <= 0x3FEU ? AddressInfo{Region::io, offset, false, false}
-                                : AddressInfo{Region::unknown, 0, false, false};
-      case 5:
+      case Region::io:
+        return {Region::io, offset, false, false};
+      case Region::palette:
         return {Region::palette, offset & static_cast<std::uint32_t>(kPaletteSize - 1U),
                 true, offset >= kPaletteSize};
-      case 6: {
+      case Region::vram: {
         const std::uint32_t bank = offset & 0x1FFFFU;
         return {Region::vram, bank >= kVramSize ? bank - 0x8000U : bank,
                 true, offset >= kVramSize};
       }
-      case 7:
+      case Region::oam:
         return {Region::oam, offset & static_cast<std::uint32_t>(kOamSize - 1U),
                 true, offset >= kOamSize};
-      case 8:
-      case 9:
-      case 10:
-      case 11:
-      case 12:
-      case 13:
+      case Region::game_pak_rom:
         return {Region::game_pak_rom,
                 address & static_cast<std::uint32_t>(kGamePakRomWindowSize - 1U),
                 false, address >= 0x0A000000U};
-      case 14:
-      case 15:
+      case Region::game_pak_save:
         return {Region::game_pak_save,
                 offset & static_cast<std::uint32_t>(kGamePakSaveWindowSize - 1U),
                 false, address >= 0x0F000000U || offset >= kGamePakSaveWindowSize};
