@@ -3890,6 +3890,12 @@ std::optional<ArmElapsedCycleEstimate> Arm7tdmi::runtime_thumb_elapsed_cycles(
   }
 
   const DecodedThumbAluInstruction decoded = decode_thumb_alu(instruction);
+  // GBATEK THUMB.4: register-controlled shifts take 1S + 1I. The
+  // internal cycle is fixed, including when Rs[7:0] is zero.
+  if (decoded.opcode == ThumbAluOpcode::lsl || decoded.opcode == ThumbAluOpcode::lsr ||
+      decoded.opcode == ThumbAluOpcode::asr || decoded.opcode == ThumbAluOpcode::ror) {
+    return ArmElapsedCycleEstimate{2, false, false};
+  }
   if (decoded.opcode != ThumbAluOpcode::mul) {
     return std::nullopt;
   }

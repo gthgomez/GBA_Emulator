@@ -929,6 +929,26 @@ int main() {
   thumb_cpu.set_register(2, 0x12345678);
   expect(thumb_cpu.step_thumb(thumb_mul_r1_r2).elapsed_cycles == 2,
          "Thumb MUL step early-exits from Rd magnitude, not Rs");
+  {
+    Arm7tdmi shifts;
+    const gba::core::WaitStateControl waitstates;
+    for (const auto opcode : {2, 3, 4, 7}) {
+      for (const auto amount : {0U, 1U, 32U, 255U}) {
+        shifts.set_register(1, 0x80000001U);
+        shifts.set_register(2, amount);
+        const auto shift = thumb_alu(opcode, 2, 1);
+        const auto step = shifts.step_thumb(shift);
+        expect(step.status == ExecuteStatus::executed && step.elapsed_cycles == 2 &&
+                   !step.data_dependent,
+               "Thumb register shift takes one internal cycle for any count");
+        expect(shifts.step_thumb(shift, thumb_memory, waitstates).elapsed_cycles == 2,
+               "timed Thumb register shift charges the same internal cycle");
+      }
+    }
+    expect(shifts.step_thumb(thumb_shift_immediate(0, 1, 2, 1)).elapsed_cycles == 1 &&
+               shifts.step_thumb(thumb_alu(1, 2, 1)).elapsed_cycles == 1,
+           "immediate shift and EOR need no extra internal cycle");
+  }
   thumb_cpu.set_register(0, 5);
   thumb_cpu.set_register(1, 6);
   expect(thumb_cpu.execute_thumb(thumb_add_r2_r0_r1) == ExecuteStatus::executed,
