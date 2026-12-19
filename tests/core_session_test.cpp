@@ -407,6 +407,33 @@ int main() {
            "HBlank DMA actually copied the source in both transfer cases");
   }
 
+  // IntrWait and VBlankIntrWait share one BIOS return path. Cartridge
+  // sequential waits belong after wake, even for a return to Thumb code.
+  for (const auto swi : {0xDF04U, 0xDF05U}) {
+    for (const auto address : {kProgramBase, 0x03000000U}) {
+      auto machine = std::make_unique<CoreSession>();
+      machine->configure_for_game_boot();
+      std::vector<std::uint8_t> program(256);
+      write_word(program, 0, swi);
+      expect(machine->memory().load_game_pak_rom(program) &&
+                 machine->memory().write16(0x03000000, swi),
+             "seed IntrWait return timing probe");
+      expect(machine->cpu().set_cpsr(0x3F), "enter Thumb for IntrWait return timing");
+      machine->cpu().set_register(Arm7tdmi::kPc, address);
+      machine->cpu().set_register(0, 1);
+      machine->cpu().set_register(1, 1);
+      const auto wait = machine->step();
+      const auto state = machine->scheduler().save_state();
+      const bool cartridge = address == kProgramBase;
+      expect(wait.step && state.hle_work_frames.size() == 1 &&
+                 state.hle_work_frames.front().interrupt_mask == 1 &&
+                 state.hle_work_frames.front().remaining_cycles == (cartridge ? 59U : 57U),
+             "only the ROM return reserves the two sequential wait states");
+      expect(wait.step->cpu_step.elapsed_cycles == (cartridge ? 11U : 3U),
+             "the entry profile excludes reallocated return cycles");
+    }
+  }
+
   auto div_hle = std::make_unique<CoreSession>();
   div_hle->bios().set_mode(BiosExecutionMode::hle);
   std::vector<std::uint8_t> swi_rom(256);

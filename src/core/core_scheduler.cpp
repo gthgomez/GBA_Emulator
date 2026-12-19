@@ -2774,9 +2774,23 @@ ArmStepResult CoreScheduler::execute_hle_swi(BiosSwiCall call,
         (void)memory_.write16(BiosHleConstants::kInterruptCheckFlags, flags & ~mask);
         if (!discard) return executed(return_cycles);
       }
-      hle_work_frames_.push_back({return_cycles, hle_irq_depth(), mask, cpu_.irq_disabled()});
+      // The SWI profile includes cartridge pipeline waits. Sleeping until
+      // an IRQ must not absorb the sequential refill on return. Move those
+      // waits across sleep, leaving the first N fetch to apply_fetch_timing.
+      constexpr std::uint32_t base_entry = 3;
+      auto entry = executed(base_entry);
+      std::uint32_t refill_waits = 0;
+      if (waitcnt_ && MemoryBus::classify(fetch_address).region == Region::game_pak_rom) {
+        const auto cartridge = MemoryBus::describe_cartridge(fetch_address);
+        const auto sequential = waitcnt_->rom_wait_states(cartridge.window).sequential;
+        const auto halfwords = call.source == BiosSwiSource::thumb ? 1U : 2U;
+        refill_waits = std::min(entry.elapsed_cycles - base_entry, sequential * halfwords);
+        entry.elapsed_cycles -= refill_waits;
+      }
+      hle_work_frames_.push_back(
+          {return_cycles + refill_waits, hle_irq_depth(), mask, cpu_.irq_disabled()});
       (void)cpu_.set_cpsr(cpu_.cpsr() & ~0x80U);
-      return executed();
+      return entry;
     }
     case 0x06:
     case 0x07: {
