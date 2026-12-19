@@ -581,6 +581,24 @@ bool DmaController::execute_channel(std::size_t channel, MemoryBus& memory,
       effective_destination_address(channel, destination_address) & ~(unit_size - 1U);
   bus_cycles += 2U;
 
+  // EEPROM is selected for a complete DMA3 halfword burst. Use the same
+  // addresses, bus charging and data latch as every other DMA transfer.
+  const bool serial = channel == 3 && !word_transfer;
+  bool command = serial && memory.eeprom_address(initial_aligned_destination);
+  MemoryBus::EepromCommand bits{};
+  std::array<std::uint8_t, 8> response{};
+  bool responding = false;
+  if (serial && memory.eeprom_address(initial_aligned_source)) {
+    // The Game Pak source advances linearly. A response is only selected
+    // while all 68 halfwords lie on the same chip. Discard an interrupted
+    // response so another transfer cannot pick up a stale selection.
+    const auto data = memory.take_eeprom_response();
+    if (data && state.current_count == 68 &&
+        memory.eeprom_address(initial_aligned_source + 67U * unit_size)) {
+      response = *data;
+      responding = true;
+    }
+  }
   for (std::uint32_t unit = 0; unit < state.current_count; ++unit) {
     const std::uint32_t aligned_source =
         effective_source_address(channel, source_address) & ~(unit_size - 1U);
@@ -604,8 +622,14 @@ bool DmaController::execute_channel(std::size_t channel, MemoryBus& memory,
       }
       [[maybe_unused]] const bool written = memory.write32(aligned_destination, value);
     } else {
-      const std::optional<std::uint16_t> read_value =
-          dma_source_uses_latch(aligned_source) ? std::nullopt : memory.read16(aligned_source);
+      std::optional<std::uint16_t> read_value;
+      if (responding && unit < 68) {
+        // Four leading dummy bits followed by eight bytes MSB first.
+        const unsigned bit = unit - 4;
+        read_value = unit < 4 ? 0 : (response[bit / 8] >> (7 - bit % 8)) & 1;
+      } else if (!dma_source_uses_latch(aligned_source)) {
+        read_value = memory.read16(aligned_source);
+      }
       const std::uint16_t value = read_value.value_or(
           static_cast<std::uint16_t>(state.data_latch & 0xFFFFU));
       if (read_value.has_value()) {
@@ -614,6 +638,10 @@ bool DmaController::execute_channel(std::size_t channel, MemoryBus& memory,
       if (drive_open_bus) {
         memory.drive_open_bus(duplicate_halfword(value));
       }
+      if (command && unit < bits.size()) {
+        command = memory.eeprom_address(aligned_destination);
+        bits[unit] = value & 1U;
+      }
       [[maybe_unused]] const bool written = memory.write16(aligned_destination, value);
     }
     source_address = step_address(source_address, source_step_control, unit_size);
@@ -621,6 +649,7 @@ bool DmaController::execute_channel(std::size_t channel, MemoryBus& memory,
         step_address(destination_address, destination_control(channel), unit_size);
   }
 
+  if (command) memory.eeprom_command(bits, state.current_count);
   units_transferred += state.current_count;
   apply_dma_bus_adjustment(
       bus_cycles, dma_game_pak_arbitration_adjustment(initial_aligned_source,

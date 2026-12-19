@@ -1602,6 +1602,7 @@ CoreDeviceTickResult CoreScheduler::advance_devices(std::uint32_t cycles) {
   std::uint64_t dma_chain_generated = 0;
   bool allow_new_dma = true;
   bool cpu_edge = true;
+  bool transmitting_eeprom_write = false;
   const auto latch = [&](DmaTrigger trigger) {
     for (std::size_t channel = 0; channel < no_channel; ++channel) {
       if (remaining[channel] == 0 && dma_.accepts_request(channel, trigger)) {
@@ -1626,7 +1627,9 @@ CoreDeviceTickResult CoreScheduler::advance_devices(std::uint32_t cycles) {
       cpu_edge_requests &= static_cast<std::uint8_t>(~bit);
       const auto trigger = requests[channel];
       if (!dma_.accepts_request(channel, trigger)) continue;
+      const bool eeprom_idle = channel == 3 && !memory_.programming_eeprom();
       const auto burst = dma_.begin_request(channel, trigger, memory_, &apu_, waitcnt_);
+      if (eeprom_idle && memory_.programming_eeprom()) transmitting_eeprom_write = true;
       merge_dma_results(total_dma_result, burst);
       merge_dma_results(trigger == DmaTrigger::immediate ? immediate_dma_result : triggered_dma_result, burst);
       if (root_request) {
@@ -1707,6 +1710,10 @@ CoreDeviceTickResult CoreScheduler::advance_devices(std::uint32_t cycles) {
     if (io_ != nullptr) {
       io_->tick(interval);
     }
+    // The DMA memory model commits bytes at burst entry. Programming
+    // latency starts only after the last bus beat, including preemption.
+    memory_.advance_cartridge_clock(interval, transmitting_eeprom_write);
+    if (transmitting_eeprom_write && remaining[3] == 0) transmitting_eeprom_write = false;
     const PpuTickEvents ppu_events = ppu_.tick(interval, interrupts_);
     if (ppu_.line_cycle() == PpuTiming::kVisibleCycles &&
         ppu_.vcount() < PpuTiming::kVisibleLines &&
@@ -1755,7 +1762,6 @@ CoreDeviceTickResult CoreScheduler::advance_devices(std::uint32_t cycles) {
     }
     elapsed += interval;
   }
-  memory_.advance_cartridge_clock(cycles + total_dma_result.bus_cycles);
   scheduler_cycles_ += cycles + total_dma_result.bus_cycles;
   const std::uint32_t total_visible_cycles = cycles + total_dma_result.bus_cycles;
   if (total_visible_cycles != 0) {

@@ -14,6 +14,120 @@
 #include "test_helpers.hpp"
 
 namespace {
+void eeprom_dma_round_trip() {
+  using namespace gba::core;
+  constexpr std::uint32_t serial = 0x0DFFFF00, buffer = 0x02000100;
+  const std::array<std::uint8_t, 8> pattern{0xCD, 0x12, 0x42, 0, 0xFF, 0x01, 0x80, 0x69};
+  // The SDK marker does not identify capacity. Exercise an explicit small
+  // backing and both address widths on the automatically selected backing.
+  for (unsigned trial : {0U, 1U, 2U}) {
+    auto source = std::make_unique<CoreSession>();
+    auto restored = std::make_unique<CoreSession>();
+    auto& bus = source->memory();
+    const bool small = trial != 2;
+    std::vector<std::uint8_t> rom(small ? 256 : 0x01000002, 0);
+    for (char c : std::string_view("EEPROM_V124")) rom.push_back(c);
+    expect(bus.load_game_pak_rom(rom) && bus.detect_game_pak_save_type() == GamePakSaveType::eeprom8k,
+           "EEPROM marker defaults to backing large enough for both protocols");
+    const auto type = trial == 0 ? GamePakSaveType::eeprom512 : *bus.detect_game_pak_save_type();
+    expect(bus.configure_game_pak_save(type), "EEPROM backing configured");
+    expect(bus.read16(0x0D000000) == (small ? 1 : 0) && bus.read16(serial) == 1,
+           "large ROM only maps the final 256 bytes to EEPROM");
+    auto transfer = [&](CoreSession& machine, bool request, unsigned count,
+                        std::uint32_t port = 0x0DFFFF00) {
+      auto& dma = machine.dma();
+      dma.write_source(3, request ? buffer : port);
+      dma.write_destination(3, request ? port : buffer);
+      dma.write_word_count(3, count);
+      dma.write_control(3, 0x8000);
+      const auto burst = machine.scheduler().advance_devices(3).immediate_dma;
+      expect(burst.units_transferred == count && burst.bus_cycles > count &&
+                 !burst.unsupported_request && !dma.enabled(3), "complete DMA3 serial burst");
+    };
+    const unsigned width = small ? 6 : 14;
+    const unsigned block = small ? 63 : 1023;
+    auto send = [&](bool read, bool stop = false) {
+      unsigned n = 0;
+      auto bit = [&](unsigned b) {
+        expect(bus.write16(buffer + 2 * n++, 0xA55A | (b & 1)), "write serial bit to EWRAM");
+      };
+      bit(1);
+      bit(read);
+      for (unsigned i = width; i > 0; --i) bit(block >> (i - 1));
+      if (!read) {
+        for (auto byte : pattern) {
+          for (int i = 7; i >= 0; --i) bit(byte >> i);
+        }
+      }
+      bit(stop);
+      transfer(*source, true, n);
+    };
+    const auto erased = bus.export_game_pak_save();
+    auto legacy = SaveStateCodec::encode(*source);
+    legacy[4] = 11;
+    expect(SaveStateCodec::decode_into(*restored, legacy).status == SaveStateDecodeStatus::ok &&
+               restored->state_hash() == source->state_hash(), "v11 EEPROM decodes idle");
+    send(false, true);
+    expect(bus.export_game_pak_save() == erased && bus.read16(serial) == 1,
+           "bad stop bit preserves the last save");
+    send(false);
+    expect(bus.eeprom_read_block(block) == pattern && bus.read16(serial) == 0,
+           "write commits in stream order and EEPROM reports busy");
+    const auto pending = SaveStateCodec::encode(*source);
+    expect(SaveStateCodec::decode_into(*restored, pending).status == SaveStateDecodeStatus::ok &&
+               restored->state_hash() == source->state_hash(), "snapshot preserves program latency");
+    for (auto* machine : {source.get(), restored.get()}) {
+      (void)machine->scheduler().advance_devices(MemoryBus::kEepromWriteCycles - 1);
+      expect(machine->memory().read16(serial) == 0, "busy before program completes");
+      (void)machine->scheduler().advance_devices(1);
+      expect(machine->memory().read16(serial) == 1, "ready after program completes");
+    }
+    const auto raw = bus.export_game_pak_save();
+    expect(bus.configure_game_pak_save(type) && bus.import_game_pak_save(type, raw),
+           "reopen raw EEPROM bytes");
+    if (!small) {
+      // A syntactically complete short write could also be a truncated
+      // 81-bit packet. Reject it after evidence of a wide chip.
+      for (unsigned i = 0; i < 73; ++i) {
+        expect(bus.write16(buffer + i * 2, i == 0), "stage short write");
+      }
+      transfer(*source, true, 73);
+      expect(bus.export_game_pak_save() == raw && bus.read16(serial) == 1,
+             "wide EEPROM rejects truncated write after battery reopen");
+    }
+    send(true);
+    transfer(*source, false, 68, 0x0DFFFF80);
+    expect(bus.read16(buffer) == 1, "crossing out of WS2 cannot return EEPROM payload");
+    transfer(*source, false, 68);
+    expect(bus.read16(buffer) == 1, "invalid burst cannot leave a stale read selected");
+    send(true);
+    const auto selected = SaveStateCodec::encode(*source);
+    auto damaged = selected;
+    damaged.at(damaged.size() - 5) = 0x7F;
+    const auto prior = restored->state_hash();
+    expect(SaveStateCodec::decode_into(*restored, damaged).status == SaveStateDecodeStatus::restore_rejected &&
+               restored->state_hash() == prior, "out-of-range EEPROM selection refused atomically");
+    damaged = selected;
+    damaged[4] = 11;
+    expect(SaveStateCodec::decode_into(*restored, damaged).status == SaveStateDecodeStatus::corrupt_payload &&
+               restored->state_hash() == prior, "old versions cannot contain an EEPROM extension");
+    expect(SaveStateCodec::decode_into(*restored, selected).status == SaveStateDecodeStatus::ok,
+           "restore between read request and response");
+    for (auto* machine : {source.get(), restored.get()}) {
+      transfer(*machine, false, 68);
+      for (unsigned i = 0; i < 68; ++i) {
+        const unsigned j = i - 4;
+        const auto expected = i < 4 ? 0 : (pattern[j / 8] >> (7 - j % 8)) & 1;
+        expect(machine->memory().read16(buffer + 2 * i) == expected,
+               "EEPROM response has four dummy bits followed by MSB-first bytes");
+      }
+      transfer(*machine, false, 68);
+      expect(machine->memory().read16(buffer) == 1, "read selection consumed once");
+    }
+    expect(source->state_hash() == restored->state_hash(), "matched serial replay");
+  }
+}
+
 void cartridge_clock_test() {
   using namespace gba::core;
   constexpr std::uint32_t data = 0x080000C4, direction = data + 2, enable = data + 4;
@@ -304,6 +418,7 @@ void interrupt_wait_snapshot_test() {
 }  // namespace
 
 int main() {
+  eeprom_dma_round_trip();
   cartridge_clock_test();
   display_history_snapshot_test();
   interrupt_wait_snapshot_test();

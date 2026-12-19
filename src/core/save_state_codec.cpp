@@ -612,7 +612,8 @@ bool parse_extensions(Reader& reader, PpuTiming::State& ppu, MemoryBus::State& m
                       std::uint32_t version) {
   if (reader.at_end()) return true;
   std::uint8_t flags = 0;
-  if (!reader.read_u8(flags) || flags == 0 || flags > (version >= 11 ? 15 : 7)) return false;
+  const unsigned allowed = version >= 12 ? 31 : version >= 11 ? 15 : 7;
+  if (!reader.read_u8(flags) || flags == 0 || flags > allowed) return false;
   if ((flags & 1U) && !reader.read_fixed(ppu.layer_enables.data(), ppu.layer_enables.size())) return false;
   if (flags & 2U) {
     auto& oam = ppu.evaluated_oam.emplace();
@@ -633,6 +634,13 @@ bool parse_extensions(Reader& reader, PpuTiming::State& ppu, MemoryBus::State& m
         !reader.read_u8(rtc.bits) || !reader.read_fixed(rtc.transfer.data(), rtc.transfer.size())) {
       return false;
     }
+  }
+  if (flags & 16U) {
+    std::uint16_t block;
+    if (!reader.read_bool(memory.eeprom.wide_address) || !reader.read_u16(block) ||
+        !reader.read_u32(memory.eeprom.busy_cycles)) return false;
+    if (block != 0xFFFF) memory.eeprom.read_block = block;
+    if (!memory.eeprom.active()) return false;
   }
   return true;
 }
@@ -947,9 +955,10 @@ std::vector<std::uint8_t> SaveStateCodec::encode(const CoreSession& session) {
   // With no clock or display history, the historical payload layout is unchanged.
   const bool layers = ppu.layer_enables != decltype(ppu.layer_enables){};
   const bool affine = ppu.mosaic_row != 0 || ppu.affine_origins != PpuTiming::AffineOrigins{};
-  if (layers || ppu.evaluated_oam || affine || memory->rtc) {
+  if (layers || ppu.evaluated_oam || affine || memory->rtc || memory->eeprom.active()) {
     write_u8(out, (layers ? 1U : 0U) | (ppu.evaluated_oam ? 2U : 0U) |
-                  (affine ? 4U : 0U) | (memory->rtc ? 8U : 0U));
+                  (affine ? 4U : 0U) | (memory->rtc ? 8U : 0U) |
+                  (memory->eeprom.active() ? 16U : 0U));
     if (layers) write_fixed(out, ppu.layer_enables.data(), ppu.layer_enables.size());
     if (ppu.evaluated_oam) write_fixed(out, ppu.evaluated_oam->data(), ppu.evaluated_oam->size());
     if (affine) {
@@ -967,6 +976,11 @@ std::vector<std::uint8_t> SaveStateCodec::encode(const CoreSession& session) {
       write_u8(out, rtc.command);
       write_u8(out, rtc.bits);
       write_fixed(out, rtc.transfer.data(), rtc.transfer.size());
+    }
+    if (memory->eeprom.active()) {
+      write_bool(out, memory->eeprom.wide_address);
+      write_u16(out, memory->eeprom.read_block.value_or(0xFFFF));
+      write_u32(out, memory->eeprom.busy_cycles);
     }
   }
   return out;

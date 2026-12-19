@@ -51,10 +51,11 @@ struct SaveStateDecodeResult {
 //   9  : stores per-channel startup delays when immediate DMA is pending.
 //   10 : adds sampled display enables, evaluated OAM and affine/mosaic history.
 //   11 : adds optional cartridge RTC and in-flight serial data after display history.
+//   12 : preserves EEPROM read selection and remaining program time.
 class SaveStateCodec {
  public:
   static constexpr std::uint32_t kMagic = 0x53534247;  // GBSS, little-endian.
-  static constexpr std::uint32_t kVersion = 11;
+  static constexpr std::uint32_t kVersion = 12;
 
   [[nodiscard]] static std::vector<std::uint8_t> encode(const CoreSession& session);
   [[nodiscard]] static SaveStateDecodeResult decode_into(

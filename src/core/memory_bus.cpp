@@ -397,6 +397,7 @@ std::optional<std::uint16_t> MemoryBus::read16(std::uint32_t address) const {
       if (rom_bytes().empty()) {
         return std::nullopt;
       }
+      if (eeprom_address(address)) return eeprom_.busy_cycles ? 0 : 1;
       if (rtc_ && rtc_->readable) {
         if (info.offset == 0xC4) return rtc_->pins;
         if (info.offset == 0xC6) return rtc_->direction;
@@ -541,6 +542,7 @@ bool MemoryBus::load_game_pak_rom(const std::vector<std::uint8_t>& data) {
   }
 
   game_pak_rom_ = std::make_shared<const std::vector<std::uint8_t>>(data);
+  eeprom_ = {};
   rtc_.reset();
   if (contains_ascii_marker(data, "SIIRTC_V")) rtc_.emplace();
   return true;
@@ -548,6 +550,7 @@ bool MemoryBus::load_game_pak_rom(const std::vector<std::uint8_t>& data) {
 
 void MemoryBus::clear_game_pak_rom() {
   game_pak_rom_.reset();
+  eeprom_ = {};
   rtc_.reset();
 }
 
@@ -640,6 +643,7 @@ bool MemoryBus::configure_game_pak_save(GamePakSaveType type) {
     return type == GamePakSaveType::none;
   }
 
+  eeprom_ = {};
   game_pak_save_type_ = type;
   game_pak_save_.assign(size, 0xFF);
   flash_bank_ = 0;
@@ -648,6 +652,7 @@ bool MemoryBus::configure_game_pak_save(GamePakSaveType type) {
 }
 
 void MemoryBus::clear_game_pak_save() {
+  eeprom_ = {};
   game_pak_save_.clear();
   game_pak_save_type_ = GamePakSaveType::none;
   flash_bank_ = 0;
@@ -668,6 +673,50 @@ std::size_t MemoryBus::game_pak_save_size() const {
 
 FlashProtocolStatus MemoryBus::flash_protocol_status() const {
   return {flash_id_mode_, flash_bank_, flash_command_state_};
+}
+
+bool MemoryBus::eeprom_address(std::uint32_t address) const {
+  // GBATEK, GBA Cart Backup EEPROM: only the last 256 bytes of WS2
+  // select the serial device on a cartridge larger than 16 MiB.
+  return (address >> 24) == 0x0D && has_game_pak_rom() && eeprom_block_count() != 0 &&
+         (rom_bytes().size() <= 0x01000000 || address >= 0x0DFFFF00);
+}
+
+void MemoryBus::eeprom_command(const EepromCommand& bits, unsigned count) {
+  if (eeprom_.busy_cycles != 0) return;
+  eeprom_.read_block.reset();
+  if (count != 9 && count != 17 && count != 73 && count != 81) return;
+  if (bits[0] != 1 || bits[count - 1] != 0) return;
+  const bool read = bits[1] == 1;
+  if (read != (count < 73)) return;
+  const unsigned address_bits = count - (read ? 3 : 67);
+  if (address_bits == 14 && game_pak_save_type_ != GamePakSaveType::eeprom8k) return;
+  // The marker alone does not distinguish chip capacities. Once a valid
+  // wide request has been seen, never interpret a truncated wide write
+  // as a new 6-bit transaction on the same backing.
+  if (address_bits == 6 && eeprom_.wide_address) return;
+  if (address_bits == 14) eeprom_.wide_address = true;
+  std::uint16_t block = 0;
+  for (unsigned i = 0; i < address_bits; ++i) block = (block << 1) | bits[2 + i];
+  // The upper four address lines on 64-Kbit EEPROMs are ignored.
+  block &= 0x03FF;
+  if (block >= eeprom_block_count()) return;
+  if (read) {
+    eeprom_.read_block = block;
+    return;
+  }
+  std::array<std::uint8_t, 8> data{};
+  for (unsigned i = 0; i < 64; ++i) {
+    data[i / 8] |= bits[2 + address_bits + i] << (7 - i % 8);
+  }
+  if (eeprom_write_block(block, data)) eeprom_.busy_cycles = kEepromWriteCycles;
+}
+
+std::optional<std::array<std::uint8_t, 8>> MemoryBus::take_eeprom_response() {
+  if (!eeprom_.read_block) return std::nullopt;
+  const auto data = eeprom_read_block(*eeprom_.read_block);
+  eeprom_.read_block.reset();
+  return data;
 }
 
 std::uint16_t MemoryBus::eeprom_block_count() const {
@@ -708,8 +757,13 @@ bool MemoryBus::import_game_pak_save(GamePakSaveType type,
     return false;
   }
 
+  eeprom_ = {};
   game_pak_save_type_ = type;
   game_pak_save_ = data;
+  if (type == GamePakSaveType::eeprom8k) {
+    eeprom_.wide_address = std::any_of(data.begin() + kEeprom512Size, data.end(),
+                                       [](std::uint8_t b) { return b != 0xFF; });
+  }
   flash_bank_ = 0;
   reset_flash_protocol();
   return true;
@@ -761,6 +815,11 @@ std::uint64_t MemoryBus::state_hash() const {
   hasher.add_bytes(game_pak_save_);
   hasher.add_bytes(mgba_debug_string_);
   hasher.add_bytes(debug_output_);
+  if (eeprom_.active()) {
+    hasher.add_u16(eeprom_.read_block.value_or(0xFFFF));
+    hasher.add_u32(eeprom_.busy_cycles);
+    hasher.add_bool(eeprom_.wide_address);
+  }
   if (rtc_) {
     // Preserve legacy hashes when migrating a ROM that had no RTC snapshot.
     const CartridgeRtc initial{};
@@ -804,6 +863,7 @@ void MemoryBus::save_state_into(State& state) const {
   state.mgba_debug_string = mgba_debug_string_;
   state.debug_output = debug_output_;
   state.rtc = rtc_;
+  state.eeprom = eeprom_;
 }
 
 bool MemoryBus::load_state(const State& state) {
@@ -834,6 +894,15 @@ bool MemoryBus::load_state(const State& state) {
 
   const bool has_rtc = contains_ascii_marker(state.game_pak_rom, "SIIRTC_V");
   if (state.rtc && (!has_rtc || !state.rtc->valid())) return false;
+  if (state.eeprom.active()) {
+    if (state.game_pak_save_type != GamePakSaveType::eeprom512 &&
+        state.game_pak_save_type != GamePakSaveType::eeprom8k) return false;
+    if ((state.eeprom.wide_address && state.game_pak_save_type != GamePakSaveType::eeprom8k) ||
+        state.eeprom.busy_cycles > kEepromWriteCycles ||
+        (state.eeprom.read_block && (state.eeprom.busy_cycles ||
+         *state.eeprom.read_block >= expected_save_size / 8))) return false;
+  }
+  eeprom_ = state.eeprom;
   rtc_ = state.rtc;
   if (has_rtc && !rtc_) rtc_.emplace();  // v3-v10 snapshot.
 

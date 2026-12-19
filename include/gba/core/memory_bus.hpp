@@ -162,6 +162,13 @@ class MemoryBus {
   static constexpr std::size_t kFlash128kSize = 128 * 1024;
   static constexpr std::size_t kEeprom512Size = 512;
   static constexpr std::size_t kEeprom8kSize = 8 * 1024;
+  static constexpr std::uint32_t kEepromWriteCycles = 108368;
+  struct EepromState {
+    std::optional<std::uint16_t> read_block;
+    std::uint32_t busy_cycles = 0;
+    bool wide_address = false;
+    [[nodiscard]] bool active() const { return read_block.has_value() || busy_cycles != 0 || wide_address; }
+  };
 
   // Complete serializable snapshot of all mutable MemoryBus state, following
   // the Timers::State save/load pattern. io_callbacks_ is wiring, not
@@ -183,6 +190,7 @@ class MemoryBus {
     std::array<std::uint8_t, 256> mgba_debug_string{};
     std::string debug_output;
     std::optional<CartridgeRtc> rtc;
+    EepromState eeprom{};
   };
 
   MemoryBus();
@@ -268,8 +276,12 @@ class MemoryBus {
   [[nodiscard]] bool load_game_pak_rom(const std::vector<std::uint8_t>& data);
   void clear_game_pak_rom();
   [[nodiscard]] bool has_cartridge_clock() const { return rtc_.has_value(); }
-  void advance_cartridge_clock(std::uint32_t cycles) {
+  [[nodiscard]] bool programming_eeprom() const { return eeprom_.busy_cycles != 0; }
+  void advance_cartridge_clock(std::uint32_t cycles, bool transmitting_write = false) {
     if (rtc_) rtc_->advance(cycles);
+    if (eeprom_.busy_cycles && !transmitting_write) {
+      eeprom_.busy_cycles = cycles >= eeprom_.busy_cycles ? 0 : eeprom_.busy_cycles - cycles;
+    }
   }
   [[nodiscard]] bool has_game_pak_rom() const;
   [[nodiscard]] std::size_t game_pak_rom_size() const;
@@ -286,6 +298,10 @@ class MemoryBus {
   [[nodiscard]] std::size_t game_pak_save_size() const;
   [[nodiscard]] FlashProtocolStatus flash_protocol_status() const;
   [[nodiscard]] std::uint16_t eeprom_block_count() const;
+  [[nodiscard]] bool eeprom_address(std::uint32_t address) const;
+  using EepromCommand = std::array<std::uint8_t, 81>;
+  void eeprom_command(const EepromCommand& bits, unsigned count);
+  [[nodiscard]] std::optional<std::array<std::uint8_t, 8>> take_eeprom_response();
   [[nodiscard]] bool eeprom_write_block(std::uint16_t block_index,
                                         const std::array<std::uint8_t, 8>& data);
   [[nodiscard]] std::optional<std::array<std::uint8_t, 8>> eeprom_read_block(
@@ -331,6 +347,7 @@ class MemoryBus {
   bool flash_id_mode_;
   std::uint8_t flash_bank_;
   std::optional<CartridgeRtc> rtc_;
+  EepromState eeprom_{};
   std::uint32_t open_bus_latch_;
   bool open_bus_latch_valid_;
   MemoryBusIoCallbacks io_callbacks_;
