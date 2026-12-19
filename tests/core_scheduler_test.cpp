@@ -2011,10 +2011,10 @@ int main() {
       timed_scheduler.step_from_pc();
   expect(hblank_rollover_thumb_branch.step.has_value(),
          "HBlank-sensitive line-rollover Thumb branch reports scheduler step");
-  expect(hblank_rollover_thumb_branch.step->cpu_step.elapsed_cycles == 5,
-         "HBlank-sensitive internal Thumb branch carries the rollover stall");
-  expect(ppu.line_cycle() == 4,
-         "HBlank-sensitive line-rollover Thumb branch advances through the stall");
+  expect(hblank_rollover_thumb_branch.step->cpu_step.elapsed_cycles == 3,
+         "HBlank-sensitive internal Thumb branch retains ordinary timing");
+  expect(ppu.line_cycle() == 2,
+         "HBlank-sensitive line-rollover Thumb branch incurs no status stall");
 
   cpu.reset();
   memory.reset();
@@ -2087,12 +2087,12 @@ int main() {
          "completing Thumb DISPSTAT load reports scheduler step");
   expect(completing_dispstat_load.step->data_access.has_value(),
          "completing Thumb DISPSTAT load reports data access");
-  expect(completing_dispstat_load.step->data_access->pre_access_cycles == 3,
-         "Thumb DISPSTAT load completing on the status edge samples completion");
-  expect(completing_dispstat_load.step->cpu_step.elapsed_cycles == 4,
-         "Thumb DISPSTAT load completing on the status edge carries the transition stall");
-  expect((cpu.register_value(0) & 0x0002U) != 0,
-         "Thumb DISPSTAT completion load observes HBlank at completion");
+  expect(completing_dispstat_load.step->data_access->pre_access_cycles == 2,
+         "Thumb DISPSTAT load completing on the status edge samples before completion");
+  expect(completing_dispstat_load.step->cpu_step.elapsed_cycles == 3,
+         "Thumb DISPSTAT load completing on the status edge keeps ordinary timing");
+  expect((cpu.register_value(0) & 0x0002U) == 0,
+         "Thumb DISPSTAT completion load observes the prior status");
 
   cpu.reset();
   ppu.reset();
@@ -2111,10 +2111,10 @@ int main() {
          "exact-edge Thumb DISPSTAT load reports scheduler step");
   expect(exact_edge_dispstat_load.step->data_access.has_value(),
          "exact-edge Thumb DISPSTAT load reports data access");
-  expect(exact_edge_dispstat_load.step->data_access->pre_access_cycles == 0,
-         "exact-edge Thumb DISPSTAT load keeps the old HBlank bit");
-  expect((cpu.register_value(0) & 0x0002U) == 0,
-         "exact-edge Thumb DISPSTAT load observes HBlank clear");
+  expect(exact_edge_dispstat_load.step->data_access->pre_access_cycles == 2,
+         "exact-edge Thumb DISPSTAT load samples on the HBlank edge");
+  expect((cpu.register_value(0) & 0x0002U) != 0,
+         "exact-edge Thumb DISPSTAT load observes HBlank set");
 
   cpu.reset();
   ppu.reset();
@@ -2135,8 +2135,8 @@ int main() {
          "Thumb DISPSTAT load reports data access");
   expect(dispstat_load.step->data_access->pre_access_cycles == 2,
          "Thumb DISPSTAT load samples at the LCD status data phase");
-  expect(dispstat_load.step->cpu_step.elapsed_cycles == 4,
-         "Thumb DISPSTAT load crossing the status transition carries the status stall");
+  expect(dispstat_load.step->cpu_step.elapsed_cycles == 3,
+         "Thumb DISPSTAT load crossing the status transition keeps ordinary timing");
   expect((cpu.register_value(0) & 0x0002U) != 0,
          "Thumb DISPSTAT load observes HBlank after its data phase");
 
@@ -2160,10 +2160,39 @@ int main() {
          "rollover Thumb DISPSTAT load reports data access");
   expect(rollover_dispstat_load.step->data_access->pre_access_cycles == 2,
          "rollover Thumb DISPSTAT load keeps the LCD status data phase");
-  expect(rollover_dispstat_load.step->cpu_step.elapsed_cycles == 6,
-         "rollover Thumb DISPSTAT load carries the line status stall");
+  expect(rollover_dispstat_load.step->cpu_step.elapsed_cycles == 3,
+         "rollover Thumb DISPSTAT load keeps ordinary timing");
   expect((cpu.register_value(0) & 0x0002U) == 0,
          "rollover Thumb DISPSTAT load observes the cleared HBlank bit");
+
+  // Sweep both IRQ configurations to catch non-monotonic reads as the
+  // display advances through drawing end, flag assertion and line rollover.
+  for (const auto edge : {PpuTiming::kVisibleCycles, PpuTiming::kHblankFlagCycles,
+                          PpuTiming::kCyclesPerLine}) {
+    for (auto start = edge - 5U; start <= edge + 5U; ++start) {
+      for (const bool pending : {false, true}) {
+        cpu.reset();
+        ppu.reset();
+        interrupts.reset();
+        timed_scheduler.reset_scheduler_cycles();
+        expect(cpu.set_cpsr(kThumbStateSupervisor), "enter Thumb for status sweep");
+        cpu.set_register(Arm7tdmi::kPc, kSyntheticProgramBase);
+        cpu.set_register(1, 0x04000004U);
+        if (pending) {
+          interrupts.write_interrupt_enable(2);
+          interrupts.request(InterruptSource::hblank);
+        }
+        ppu.tick(start, interrupts);
+        const auto load = timed_scheduler.step_from_pc();
+        const auto sample = (start + 2U) % PpuTiming::kCyclesPerLine;
+        expect(load.step && load.step->data_access &&
+                   load.step->data_access->pre_access_cycles == 2 &&
+                   load.step->cpu_step.elapsed_cycles == 3 &&
+                   ((cpu.register_value(0) & 2U) != 0) == (sample >= PpuTiming::kHblankFlagCycles),
+               "DISPSTAT follows the sampled raster phase independently of pending IRQs");
+      }
+    }
+  }
 
   cpu.reset();
   timers.reset();
@@ -2191,10 +2220,11 @@ int main() {
          "late-HBlank timer load reports scheduler step");
   expect(late_hblank_timer_load.step->data_access.has_value(),
          "late-HBlank timer load reports data access");
-  expect(late_hblank_timer_load.step->data_access->pre_access_cycles == 3,
-         "IME-masked late-HBlank timer load samples at the data phase");
-  expect(cpu.register_value(0) == 0x0103U,
-         "IME-masked late-HBlank timer load observes timer after data phase");
+  expect(late_hblank_timer_load.step->data_access->pre_access_cycles == 0 &&
+             late_hblank_timer_load.step->cpu_step.elapsed_cycles == 3,
+         "IME-masked late-HBlank timer load keeps ordinary timing");
+  expect(cpu.register_value(0) == 0x0100U,
+         "IME-masked late-HBlank timer load samples the same counter as an unmasked read");
 
   cpu.reset();
   timers.reset();
@@ -2217,10 +2247,11 @@ int main() {
          "early-HBlank timer load reports scheduler step");
   expect(early_hblank_timer_load.step->data_access.has_value(),
          "early-HBlank timer load reports data access");
-  expect(early_hblank_timer_load.step->data_access->pre_access_cycles == 3,
-         "IME-masked early-HBlank timer load samples at the data phase");
-  expect(cpu.register_value(0) == 0x0103U,
-         "IME-masked early-HBlank timer load observes timer after data phase");
+  expect(early_hblank_timer_load.step->data_access->pre_access_cycles == 0 &&
+             early_hblank_timer_load.step->cpu_step.elapsed_cycles == 3,
+         "IME-masked early-HBlank timer load keeps ordinary timing");
+  expect(cpu.register_value(0) == 0x0100U,
+         "IME-masked early-HBlank timer load samples the same counter as an unmasked read");
 
   cpu.reset();
   timers.reset();
@@ -2246,10 +2277,11 @@ int main() {
          "clear-side VBlank timer load reports scheduler step");
   expect(clear_side_timer_load.step->data_access.has_value(),
          "clear-side VBlank timer load reports data access");
-  expect(clear_side_timer_load.step->data_access->pre_access_cycles == 4,
-         "pending HBlank clear-side timer load samples at the line-clear settle point");
-  expect(cpu.register_value(0) == 0x0104U,
-         "pending HBlank clear-side timer load observes timer after clear settle");
+  expect(clear_side_timer_load.step->data_access->pre_access_cycles == 0 &&
+             clear_side_timer_load.step->cpu_step.elapsed_cycles == 3,
+         "pending HBlank clear-side timer load keeps ordinary timing");
+  expect(cpu.register_value(0) == 0x0100U,
+         "pending HBlank clear-side timer load samples the same counter as an unmasked read");
 
   cpu.reset();
   timers.reset();
@@ -2277,10 +2309,11 @@ int main() {
          "long HBlank poll timer load reports scheduler step");
   expect(long_hblank_timer_load.step->data_access.has_value(),
          "long HBlank poll timer load reports data access");
-  expect(long_hblank_timer_load.step->data_access->pre_access_cycles == 2,
-         "long HBlank poll timer load samples before normal completion");
-  expect(cpu.register_value(0) == 0x0102U,
-         "long HBlank poll timer load observes timer at the early sample point");
+  expect(long_hblank_timer_load.step->data_access->pre_access_cycles == 0 &&
+             long_hblank_timer_load.step->cpu_step.elapsed_cycles == 3,
+         "long HBlank poll timer load keeps ordinary timing");
+  expect(cpu.register_value(0) == 0x0100U,
+         "long HBlank poll timer load samples the same counter as an unmasked read");
 
   cpu.reset();
   timers.reset();
@@ -2358,8 +2391,8 @@ int main() {
          "HBlank IWRAM Thumb store executes");
   expect(hblank_iwram_thumb_store.step->cpu_step.memory_timing_applied,
          "HBlank IWRAM Thumb store uses internal data timing");
-  expect(hblank_iwram_thumb_store.step->cpu_step.elapsed_cycles == 1,
-         "HBlank IWRAM Thumb store overlaps the internal store bus cycle");
+  expect(hblank_iwram_thumb_store.step->cpu_step.elapsed_cycles == 2,
+         "HBlank IWRAM Thumb store charges the internal store bus cycle");
   expect_read32(memory, kSyntheticProgramBase + 0x104U, 0x55667788U,
                 "HBlank IWRAM Thumb store writes through the timed scheduler");
 

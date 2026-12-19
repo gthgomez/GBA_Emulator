@@ -208,6 +208,28 @@ int main() {
   expect(!halt_traces.empty() && halt_traces.front().find("HALT entry") == 0,
          "debug trace sink receives Halt entry diagnostics");
 
+  // A save taken at the vector must preserve the suspended Halt return.
+  expect(hblank_halt_before->memory().write32(0x03007FFC, 0x03000000) &&
+             hblank_halt_before->memory().write32(0x03000000, 0xE12FFF1E),
+         "seed a BX LR handler in IWRAM");
+  auto resumed = std::make_unique<CoreSession>();
+  resumed->load_state(hblank_halt_before->save_state());
+  resumed->interrupts().write_interrupt_flags(kHblankIrqBit);
+  const auto dispatch = resumed->step();
+  expect(dispatch.step && !dispatch.instruction &&
+             resumed->cpu().register_value(Arm7tdmi::kPc) == 0x03000000,
+         "restored wake dispatches the IRQ before resuming Halt");
+  expect(resumed->step().instruction == 0xE12FFF1EU, "execute the guest IRQ handler");
+  const auto irq_return = resumed->step();
+  expect(irq_return.step && !irq_return.instruction &&
+             resumed->cpu().register_value(Arm7tdmi::kPc) == kProgramBase + 2,
+         "IRQ returns to the suspended Thumb caller");
+  const auto epilogue = resumed->step();
+  expect(epilogue.step && !epilogue.instruction &&
+             epilogue.step->cpu_step.elapsed_cycles == 31 &&
+             resumed->cpu().register_value(Arm7tdmi::kPc) == kProgramBase + 2,
+         "IRQ register restoration and Halt return complete before guest fetch");
+
   auto hblank_halt_pending = std::make_unique<CoreSession>();
   hblank_halt_pending->bios().set_mode(BiosExecutionMode::hle);
   expect(hblank_halt_pending->memory().load_game_pak_rom(halt_rom),
@@ -269,6 +291,12 @@ int main() {
              masked_halt->scheduler().scheduler_cycles() == request_cycle + 1 &&
              masked_halt->cpu().register_value(Arm7tdmi::kPc) == halt_caller + 4,
          "an IME-masked wake advances one device cycle before fetching the caller");
+  const auto halt_return = masked_halt->step();
+  expect(halt_return.step && !halt_return.instruction &&
+             halt_return.step->cpu_step.elapsed_cycles == 23 &&
+             masked_halt->scheduler().scheduler_cycles() == request_cycle + 24 &&
+             masked_halt->cpu().register_value(Arm7tdmi::kPc) == halt_caller + 4,
+         "masked wake charges the SWI epilogue without an IRQ register restore");
   expect(masked_halt->step().instruction == kAddR0R0Imm1,
          "post-Halt guest instruction executes once the BIOS has returned");
 

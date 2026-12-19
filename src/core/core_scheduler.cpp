@@ -29,6 +29,14 @@ constexpr std::uint32_t kIntrWaitCoarseBatchCycles = 64U;
 // IWRAM ARM/Thumb fixtures isolate 46 call cycles from token/memory work.
 // execute_hle_swi already charges three of these cycles at admission.
 constexpr std::uint32_t kHleLz77AdditionalCallCycles = 43U;
+// Halt SWI resumes through the BIOS before the caller can issue a fetch.
+// Model the open HLE epilogue in internal memory: BX, three dispatch slots,
+// three LDMs (n+2), two status writes, and the final exception return.
+constexpr std::uint32_t kHaltReturnCycles =
+    3U + 3U + (2U + 2U) + 1U + (1U + 2U) + 1U + (3U + 2U) + 3U;
+// For an IRQ wake the BIOS additionally reloads r0-r3,r12,lr. The IRQ
+// dispatcher already charges for the SUBS instruction returning to Halt.
+constexpr std::uint32_t kHaltIrqRestoreCycles = 6U + 2U;
 constexpr std::uint32_t kTimerIoBase = 0x04000100U;
 constexpr std::uint32_t kTimerIoEnd = 0x04000110U;
 constexpr std::uint32_t kDispstatIo = 0x04000004U;
@@ -88,11 +96,6 @@ constexpr std::uint8_t kAutoIrqChainedPostHleReturnLatencyCycles = 1;
 constexpr std::uint32_t kTimerIoDataPhaseCycles = 1;
 constexpr std::uint32_t kTimerIoLoadDataPhaseCycles = 3;
 constexpr std::uint32_t kDispstatIoLoadDataPhaseCycles = 2;
-constexpr std::uint32_t kDispstatIoLoadCompletionCycles = 3;
-constexpr std::uint32_t kDispstatHblankTransitionStallCycles = 1;
-constexpr std::uint32_t kDispstatLineRolloverStallCycles = 3;
-constexpr std::uint32_t kDispstatLateHblankSetStallCycles = 3;
-constexpr std::uint32_t kDispstatHblankClearTimerSampleCycle = 14;
 constexpr std::uint32_t kInterruptFlagStoreDataPhaseCycles = 2;
 constexpr std::uint32_t kSpacedTimerIoDispatchGapCycles = 16;
 constexpr std::uint32_t kLooseTimerIoIrqDispatchGapCycles = 12;
@@ -410,132 +413,6 @@ struct DataAccessTimingProbe {
     return kInterruptFlagStoreDataPhaseCycles;
   }
   return 0;
-}
-
-[[nodiscard]] bool late_hblank_timer_load_samples_on_data_phase(
-    const std::optional<DataAccessTimingProbe>& data_access,
-    const PpuTiming& ppu, const InterruptController& interrupts) {
-  if (!data_access.has_value() || !data_access->load ||
-      data_access->width != AccessWidth::halfword ||
-      !timer_io_address(data_access->address) || interrupts.master_enabled() ||
-      !interrupts.enabled(InterruptSource::hblank)) {
-    return false;
-  }
-
-  const std::uint32_t start = ppu.line_cycle();
-  const std::uint32_t sample_cycle = start + kTimerIoLoadDataPhaseCycles;
-  return ppu.vblank() || ppu.hblank() ||
-         (start < PpuTiming::kHblankFlagCycles &&
-          sample_cycle >= PpuTiming::kHblankFlagCycles);
-}
-
-[[nodiscard]] std::optional<std::uint32_t>
-dispstat_hblank_clear_timer_load_pre_access_cycles(
-    const std::optional<DataAccessTimingProbe>& data_access,
-    const PpuTiming& ppu, const InterruptController& interrupts) {
-  if (!data_access.has_value() || !data_access->load ||
-      data_access->width != AccessWidth::halfword ||
-      !timer_io_address(data_access->address) || interrupts.master_enabled() ||
-      !interrupts.enabled(InterruptSource::hblank) ||
-      !interrupts.requested(InterruptSource::hblank) || !ppu.vblank() ||
-      ppu.hblank()) {
-    return std::nullopt;
-  }
-
-  const std::uint32_t start = ppu.line_cycle();
-  if (start >= kDispstatHblankClearTimerSampleCycle) {
-    return std::nullopt;
-  }
-  return kDispstatHblankClearTimerSampleCycle - start;
-}
-
-[[nodiscard]] bool long_hblank_poll_timer_load_samples_before_completion(
-    const std::optional<DataAccessTimingProbe>& data_access,
-    const PpuTiming& ppu, const InterruptController& interrupts,
-    std::uint32_t timer_io_gap_cycles) {
-  if (!data_access.has_value() || !data_access->load ||
-      data_access->width != AccessWidth::halfword ||
-      !timer_io_address(data_access->address) || interrupts.master_enabled() ||
-      !interrupts.enabled(InterruptSource::hblank) || !ppu.hblank()) {
-    return false;
-  }
-
-  constexpr std::uint32_t kLongHblankPollingGapCycles =
-      PpuTiming::kHblankFlagCycles - kDispstatIoLoadCompletionCycles -
-      kDispstatHblankTransitionStallCycles - kTimerIoDataPhaseCycles;
-  return timer_io_gap_cycles >= kLongHblankPollingGapCycles;
-}
-
-[[nodiscard]] std::uint32_t adjust_dispstat_hblank_set_pre_access_cycles(
-    const std::optional<DataAccessTimingProbe>& data_access,
-    const PpuTiming& ppu, std::uint32_t pre_access_cycles) {
-  if (!data_access.has_value() || !data_access->load ||
-      !access_covers_address(data_access->address, data_access->width, kDispstatIo) ||
-      pre_access_cycles == 0) {
-    return pre_access_cycles;
-  }
-
-  const std::uint32_t start = ppu.line_cycle();
-  const std::uint32_t data_sample = start + pre_access_cycles;
-  const std::uint32_t load_completion =
-      start + kDispstatIoLoadCompletionCycles;
-  if (start < PpuTiming::kHblankFlagCycles &&
-      data_sample == PpuTiming::kHblankFlagCycles) {
-    return 0;
-  }
-  const bool completes_on_hblank_flag =
-      data_sample < PpuTiming::kHblankFlagCycles &&
-      load_completion >= PpuTiming::kHblankFlagCycles;
-  return completes_on_hblank_flag ? kDispstatIoLoadCompletionCycles
-                                  : pre_access_cycles;
-}
-
-[[nodiscard]] std::uint32_t dispstat_status_transition_stall_cycles(
-    const std::optional<DataAccessTimingProbe>& data_access,
-    const PpuTiming& ppu, const InterruptController& interrupts,
-    std::uint32_t pre_access_cycles) {
-  if (!data_access.has_value() || !data_access->load ||
-      !access_covers_address(data_access->address, data_access->width, kDispstatIo) ||
-      pre_access_cycles == 0) {
-    return 0;
-  }
-
-  const std::uint32_t start = ppu.line_cycle();
-  const std::uint32_t end = start + pre_access_cycles;
-  const bool masked_pending_hblank =
-      !interrupts.master_enabled() && interrupts.enabled(InterruptSource::hblank) &&
-      interrupts.requested(InterruptSource::hblank);
-  if (masked_pending_hblank &&
-      start > PpuTiming::kHblankFlagCycles + kDispstatIoLoadCompletionCycles +
-                  kDispstatHblankTransitionStallCycles &&
-      start <= PpuTiming::kHblankFlagCycles + kDispstatIoLoadCompletionCycles +
-                   kDispstatLateHblankSetStallCycles &&
-      ppu.hblank()) {
-    return kDispstatLateHblankSetStallCycles;
-  }
-  const bool crosses_raw_hblank =
-      start <= PpuTiming::kVisibleCycles && end >= PpuTiming::kVisibleCycles;
-  const bool crosses_dispstat_hblank =
-      start < PpuTiming::kHblankFlagCycles && end >= PpuTiming::kHblankFlagCycles;
-  const bool crosses_line_rollover = end >= PpuTiming::kCyclesPerLine;
-  if (crosses_line_rollover) {
-    return kDispstatLineRolloverStallCycles;
-  }
-  if (crosses_dispstat_hblank) {
-    return kDispstatHblankTransitionStallCycles;
-  }
-  return crosses_raw_hblank ? 1U : 0U;
-}
-
-[[nodiscard]] bool crosses_ppu_status_transition(std::uint32_t start,
-                                                  std::uint32_t cycles) {
-  if (cycles == 0) {
-    return false;
-  }
-  const std::uint32_t end = start + cycles;
-  return (start < PpuTiming::kVisibleCycles && end >= PpuTiming::kVisibleCycles) ||
-         (start < PpuTiming::kHblankFlagCycles && end >= PpuTiming::kHblankFlagCycles) ||
-         end >= PpuTiming::kCyclesPerLine;
 }
 
 [[nodiscard]] std::uint32_t adjust_slow_timer_load_pre_access_cycles(
@@ -1942,27 +1819,8 @@ CoreSchedulerStepResult CoreScheduler::step_arm(
   const bool return_latency_pending_before_pre_access =
       hle_irq_return_latency_pending_;
   std::uint32_t pre_access_cycles = 0;
-  std::uint32_t dispstat_transition_stall_cycles = 0;
   if (data_access.has_value()) {
     pre_access_cycles = io_store_pre_access_cycles(data_access.value());
-    if (late_hblank_timer_load_samples_on_data_phase(data_access, ppu_,
-                                                     interrupts_)) {
-      pre_access_cycles = kTimerIoLoadDataPhaseCycles;
-    }
-    if (const std::optional<std::uint32_t> clear_timer_cycles =
-            dispstat_hblank_clear_timer_load_pre_access_cycles(data_access, ppu_,
-                                                               interrupts_)) {
-      pre_access_cycles = clear_timer_cycles.value();
-    }
-    if (long_hblank_poll_timer_load_samples_before_completion(
-            data_access, ppu_, interrupts_, timer_io_gap_cycles)) {
-      pre_access_cycles = kDispstatIoLoadDataPhaseCycles;
-    }
-    pre_access_cycles = adjust_dispstat_hblank_set_pre_access_cycles(
-        data_access, ppu_, pre_access_cycles);
-    dispstat_transition_stall_cycles =
-        dispstat_status_transition_stall_cycles(data_access, ppu_, interrupts_,
-                                               pre_access_cycles);
   }
   pre_access_cycles = adjust_slow_timer_load_pre_access_cycles(
       pre_access_cycles, data_access, timer_io_access, spaced_timer_io_access,
@@ -2035,11 +1893,6 @@ CoreSchedulerStepResult CoreScheduler::step_arm(
           : (waitcnt_ != nullptr ? cpu_.step_arm(instruction, memory_, *waitcnt_,
                                                  elapsed_override)
                                  : cpu_.step_arm(instruction, memory_));
-  if (cpu_step.status == ExecuteStatus::executed &&
-      dispstat_transition_stall_cycles != 0) {
-    cpu_step.elapsed_cycles += dispstat_transition_stall_cycles;
-    cpu_step.total_elapsed_cycles += dispstat_transition_stall_cycles;
-  }
   bool irq_serviced = false;
 
   if (cpu_step.status == ExecuteStatus::skipped_condition &&
@@ -2166,27 +2019,8 @@ CoreSchedulerStepResult CoreScheduler::step_thumb(
   const bool return_latency_pending_before_pre_access =
       hle_irq_return_latency_pending_;
   std::uint32_t pre_access_cycles = 0;
-  std::uint32_t dispstat_transition_stall_cycles = 0;
   if (data_access.has_value()) {
     pre_access_cycles = io_store_pre_access_cycles(data_access.value());
-    if (late_hblank_timer_load_samples_on_data_phase(data_access, ppu_,
-                                                     interrupts_)) {
-      pre_access_cycles = kTimerIoLoadDataPhaseCycles;
-    }
-    if (const std::optional<std::uint32_t> clear_timer_cycles =
-            dispstat_hblank_clear_timer_load_pre_access_cycles(data_access, ppu_,
-                                                               interrupts_)) {
-      pre_access_cycles = clear_timer_cycles.value();
-    }
-    if (long_hblank_poll_timer_load_samples_before_completion(
-            data_access, ppu_, interrupts_, timer_io_gap_cycles)) {
-      pre_access_cycles = kDispstatIoLoadDataPhaseCycles;
-    }
-    pre_access_cycles = adjust_dispstat_hblank_set_pre_access_cycles(
-        data_access, ppu_, pre_access_cycles);
-    dispstat_transition_stall_cycles =
-        dispstat_status_transition_stall_cycles(data_access, ppu_, interrupts_,
-                                               pre_access_cycles);
   }
   pre_access_cycles = adjust_slow_timer_load_pre_access_cycles(
       pre_access_cycles, data_access, timer_io_access, spaced_timer_io_access,
@@ -2262,11 +2096,6 @@ CoreSchedulerStepResult CoreScheduler::step_thumb(
                                                    prefetch_internal_load_overlap,
                                                    elapsed_override)
                                  : cpu_.step_thumb(instruction, memory_));
-  if (cpu_step.status == ExecuteStatus::executed &&
-      dispstat_transition_stall_cycles != 0) {
-    cpu_step.elapsed_cycles += dispstat_transition_stall_cycles;
-    cpu_step.total_elapsed_cycles += dispstat_transition_stall_cycles;
-  }
   bool irq_serviced = false;
 
   if (cpu_step.status == ExecuteStatus::skipped_condition &&
@@ -2625,8 +2454,17 @@ std::optional<CoreSchedulerStepResult> CoreScheduler::advance_hle_work() {
       idle += cycles;
       if (scheduler_cycles_ / PpuTiming::kCyclesPerFrame != frame_before_dma) return result(idle, false);
     }
+    // A raw HALTCNT write has no suspended SWI return at this IRQ depth.
+    const bool returning_from_swi = !hle_work_frames_.empty() &&
+        hle_work_frames_.back().owner_irq_depth == hle_irq_depth() &&
+        !hle_work_frames_.back().interrupt_mask;
     const bool irq = service_pending_irq();
-    if (irq) reset_auto_irq_latency();
+    if (irq) {
+      reset_auto_irq_latency();
+      if (returning_from_swi) {
+        hle_work_frames_.back().remaining_cycles += kHaltIrqRestoreCycles;
+      }
+    }
     return result(idle + 1, irq);
   }
   if (interrupts_.irq_line_active() && !cpu_.irq_disabled()) {
@@ -2904,6 +2742,7 @@ ArmStepResult CoreScheduler::execute_hle_swi(BiosSwiCall call,
                            " cycle=" + std::to_string(ppu_.line_cycle());
         debug_trace_sink_(trace.c_str());
       }
+      queue_hle_work(kHaltReturnCycles);
       halt_until_interrupt();
       return executed(1);
     case 0x04:
@@ -3566,38 +3405,10 @@ CoreSchedulerFetchStepResult CoreScheduler::step_from_pc() {
       suppress_next_thumb_prefetch_execute_bubble_;
   suppress_next_thumb_prefetch_execute_bubble_ = false;
   const bool previous_thumb_internal_load = previous_thumb_internal_load_;
-  std::optional<ArmElapsedCycleEstimate> elapsed_override =
+  const std::optional<ArmElapsedCycleEstimate> elapsed_override =
       has_waitcnt ? thumb_rom_multiply_elapsed_override(cpu_, instruction.value(),
                                                        fetch_address, waitcnt_)
                   : std::nullopt;
-  if (!elapsed_override.has_value() && has_waitcnt &&
-      ppu_.line_cycle() >= PpuTiming::kVisibleCycles &&
-      interrupts_.requested(InterruptSource::hblank) &&
-      Arm7tdmi::can_decode_thumb_memory_transfer(instruction.value())) {
-    const DecodedThumbMemoryTransferInstruction decoded =
-        Arm7tdmi::decode_thumb_memory_transfer(instruction.value());
-    if (!decoded.load) {
-      const std::uint32_t base =
-          decoded.rb == Arm7tdmi::kPc
-              ? (cpu_.register_value(Arm7tdmi::kPc) + 4U) & ~0x3U
-              : cpu_.register_value(decoded.rb);
-      const std::uint32_t offset =
-          decoded.offset_is_register ? cpu_.register_value(decoded.offset) : decoded.offset;
-      const Region fetch_region = MemoryBus::classify(fetch_address).region;
-      const Region data_region = MemoryBus::classify(base + offset).region;
-      if ((fetch_region == Region::iwram || fetch_region == Region::ewram) &&
-          (data_region == Region::iwram || data_region == Region::ewram)) {
-        const MemoryAccessTiming timing =
-            MemoryBus::timing(base + offset,
-                              thumb_probe_access_width(decoded.kind), *waitcnt_);
-        const std::uint32_t cycles =
-            static_cast<std::uint32_t>(timing.sequential) * 2U;
-        if (cycles > 0) {
-          elapsed_override = ArmElapsedCycleEstimate{cycles - 1U, false, true};
-        }
-      }
-    }
-  }
   CoreSchedulerStepResult step =
       step_thumb(instruction.value(), prefetch_internal_load_overlap,
                  elapsed_override);
@@ -3628,52 +3439,12 @@ CoreSchedulerFetchStepResult CoreScheduler::step_from_pc() {
             ? thumb_branch_exchange_refill_cycles(
                   fetch_address, branch_target, waitcnt_)
             : thumb_branch_refill_cycles(branch_target, waitcnt_);
-    const Region branch_fetch_region = MemoryBus::classify(fetch_address).region;
-    const bool internal_code_branch =
-        branch_fetch_region == Region::iwram || branch_fetch_region == Region::ewram;
-    const bool hblank_status_sensitive =
-        ppu_.hblank_irq_enabled() || interrupts_.enabled(InterruptSource::hblank) ||
-        interrupts_.requested(InterruptSource::hblank);
-    const bool conditional_branch =
-        (instruction.value() & 0xF000U) == 0xD000U &&
-        (instruction.value() & 0x0F00U) != 0x0F00U;
-    const bool hblank_sensitive_conditional_branch =
-        hblank_status_sensitive && conditional_branch;
-    const std::uint32_t pre_refill_line_cycle = ppu_.line_cycle();
-    const bool branch_execute_crossed_line_rollover =
-        internal_code_branch &&
-        hblank_status_sensitive &&
-        !conditional_branch &&
-        step.cpu_step.elapsed_cycles > 0 &&
-        step.cpu_step.elapsed_cycles <= PpuTiming::kCyclesPerLine &&
-        pre_refill_line_cycle < step.cpu_step.elapsed_cycles;
     seed_prefetch_after_branch_exchange =
         branch_exchange &&
         branch_exchange_seeds_fast_prefetch(fetch_address, branch_target,
                                             waitcnt_);
     const CoreDeviceTickResult refill_devices = advance_devices(refill_cycles);
     charge_pipeline_refill(step, refill_devices, refill_cycles);
-    const bool refill_crosses_status_transition =
-        !hblank_sensitive_conditional_branch &&
-        crosses_ppu_status_transition(pre_refill_line_cycle, refill_cycles);
-    if (internal_code_branch && hblank_status_sensitive &&
-        (!conditional_branch || hblank_sensitive_conditional_branch) &&
-        refill_crosses_status_transition) {
-      const CoreDeviceTickResult transition_stall = advance_devices(1);
-      merge_device_ticks(step.devices, transition_stall);
-      ++step.cpu_step.elapsed_cycles;
-      ++step.cpu_step.total_elapsed_cycles;
-      step.scheduler_cycles = scheduler_cycles_;
-    }
-    if (branch_execute_crossed_line_rollover) {
-      constexpr std::uint32_t kInternalThumbBranchRolloverStallCycles = 2;
-      const CoreDeviceTickResult rollover_stall =
-          advance_devices(kInternalThumbBranchRolloverStallCycles);
-      merge_device_ticks(step.devices, rollover_stall);
-      step.cpu_step.elapsed_cycles += kInternalThumbBranchRolloverStallCycles;
-      step.cpu_step.total_elapsed_cycles += kInternalThumbBranchRolloverStallCycles;
-      step.scheduler_cycles = scheduler_cycles_;
-    }
   }
   if (previous_thumb_internal_load && should_advance_pc && prefetch_hit &&
       fetch_cycles == 0 && has_waitcnt && waitcnt_->prefetch_enabled() &&
