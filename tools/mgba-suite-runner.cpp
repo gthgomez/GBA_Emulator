@@ -1096,9 +1096,13 @@ gba::core::CoreSchedulerRunResult run_with_last_step(gba::core::CoreSession& ses
       previous_active_subtest = last_step.active_subtest;
     }
     last_step.thumb_state = session.cpu().thumb_state();
-    recent_steps.push_back(last_step);
-    if (recent_step_limit != 0 && recent_steps.size() > recent_step_limit) {
-      recent_steps.pop_front();
+    // A zero-window run needs counters and the last step, not a multi-GB
+    // history of every instruction in a long suite.
+    if (recent_step_limit != 0) {
+      if (recent_steps.size() == recent_step_limit) {
+        recent_steps.pop_front();
+      }
+      recent_steps.push_back(last_step);
     }
 
     if (step.fetch_failed) {
