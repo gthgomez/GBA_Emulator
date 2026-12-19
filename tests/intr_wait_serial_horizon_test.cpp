@@ -35,8 +35,8 @@ constexpr std::uint32_t kGamePakProgramBase = 0x08000000U;
 constexpr std::uint32_t kSiocnt = 0x04000128U;
 // Normal 8-bit mode, internal clock, IRQ enabled, start bit set.
 constexpr std::uint16_t kStartNormalEightBitTransfer = 0x4081U;
-// 8 bits * 64 cycles/bit + 40 cycles completion latency.
-constexpr std::uint32_t kNormalEightBitTransferCycles = 552U;
+// 8 bits * 64 cycles/bit. IF is raised at the last serial clock.
+constexpr std::uint32_t kNormalEightBitTransferCycles = 512U;
 // Must match CoreScheduler's private kIntrWaitCoarseBatchCycles: the value a
 // batched IntrWait would advance if the serial horizon were absent.
 constexpr std::uint32_t kCoarseBatchCycles = 64U;

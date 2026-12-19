@@ -73,3 +73,43 @@ produced 228 and 226 on flips 3 and 5. Both disagree with e694203. The old
 guest also requires 228 on flip 3, which cannot equal 21 plus an integer
 multiple of eight. Keep its mismatches visible. The DMA assertions in the
 same menu are a separate qualification.
+
+## Normal serial control and Halt regression
+
+The former serial implementation in fb4bc28 added 40 cycles to every normal
+transfer, even with interrupts off. The busy bit also read back as permanently
+set. Modelling the BIOS return on top of that shifted every normal SIO timing
+result 31 cycles late. The guest times a complete IRQ round trip by reading
+timer 0 after returning from Halt. That observation alone cannot determine
+the moment of the final serial clock.
+
+The [NBA serial model](https://github.com/nba-emu/NanoBoyAdvance/blob/55b5cf0ae3d929582ac5bfd486558173502b8354/src/nba/src/bus/io.cc)
+and [mGBA normal-mode clock calculation](https://github.com/mgba-emu/mgba/blob/26b7884bc25a5933960f3cdcd98bac1ae14d42e2/src/gba/sio/lockstep.c)
+both use 8 or 64 clocks per bit. The corrected normal-mode model clears busy
+at the final clock and requests IF at that edge when enabled.
+
+| Mode | Bit clocks | Guest with clocks alone | Public reference |
+|---|---:|---:|---:|
+| 8 bits, 256 kHz | 512 | 624 | 633 |
+| 8 bits, 2 MHz | 64 | 176 | 185 |
+| 32 bits, 256 kHz | 2048 | 2160 | 2169 |
+| 32 bits, 2 MHz | 256 | 368 | 377 |
+
+With the clock fix alone, the traced handler and BIOS round trip accounted for
+112 of the 121 cycles beyond the bit clocks in all four tests. The remaining
+nine cycles are an empirical HLE estimate for an IRQ-serviced serial Halt.
+The physical origin of this residual is unresolved. It belongs to the
+suspended return estimate so that neither the data register poll nor IF
+visibility is delayed. It applies only to an unambiguous serial IRQ wake.
+Raw HALTCNT, masked wakes, IntrWait and concurrent enabled IRQs retain their
+ordinary paths. Recheck the estimate when changing IRQ dispatch, IWRAM
+instruction timing or BIOS modelling.
+
+On both pinned builds the official runner reached END with 90 SIO read checks
+and four normal-mode timing checks passing, zero unsupported steps and zero
+fetch failures. Upstream skips the four multiplayer timing cases. Native
+controls cover both speeds and lengths, busy polling with IRQ enabled and
+disabled, cancellation, restore at the final clock, raw and BIOS Halt, and
+mixed interrupt requests. This does not establish link-cable support, peer
+payload exchange, or physical latency. The data registers still retain locally
+written payloads without a peer.

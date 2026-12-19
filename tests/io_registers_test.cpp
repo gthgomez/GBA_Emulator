@@ -202,18 +202,43 @@ int main() {
   expect(io.write16(0x04000150, 0xFFFF), "JOY_RECV_L write is accepted");
   expect_read16(io, 0x04000150, 0, "JOY_RECV_L idle read is zero");
   expect(!interrupts.requested(InterruptSource::serial), "serial IRQ starts clear");
-  expect(io.write16(0x04000128, 0x4081), "SIOCNT starts normal 8-bit transfer");
-  io.tick(551);
-  expect(!interrupts.requested(InterruptSource::serial),
-         "SIO transfer waits for full bit-clock duration");
+  // Poll at the bit-clock boundary both with and without IRQ delivery.
+  // Saving during the last clock must preserve exactly one pending edge.
+  for (const auto bits : {8U, 32U}) {
+    for (const auto divisor : {8U, 64U}) {
+      for (const bool irq : {false, true}) {
+        const auto control = static_cast<std::uint16_t>(
+            (bits == 32U ? 0x1000U : 0U) | (divisor == 8U ? 2U : 0U) |
+            (irq ? 0x4000U : 0U) | 0x0081U);
+        expect(io.write16(0x04000128, control), "start internal-clock normal transfer");
+        expect(io.sio_transfer_cycles_remaining() == bits * divisor,
+               "serial duration uses only the selected bit clocks");
+        io.tick(bits * divisor - 1U);
+        expect_read16(io, 0x04000128, control | 4U, "busy persists through the last bit");
+        expect(io.sio_transfer_active() && !interrupts.requested(InterruptSource::serial),
+               "serial transfer cannot raise IF early");
+        const auto last_bit = io.save_state();
+        for (const auto advance : {1U, 100U}) {
+          io.load_state(last_bit);
+          io.tick(advance);
+          expect_read16(io, 0x04000128, (control & ~0x80U) | 4U,
+                        "normal serial busy clears on completion");
+          expect(!io.sio_transfer_active() && io.sio_transfer_cycles_remaining() == 0 &&
+                     interrupts.requested(InterruptSource::serial) == irq,
+                 "only an enabled IRQ fires on the last bit");
+          interrupts.write_interrupt_flags(irq_bit(InterruptSource::serial));
+          io.tick(1);
+          expect(!interrupts.requested(InterruptSource::serial), "completed SIO fires once");
+        }
+      }
+    }
+  }
+  expect(io.write16(0x04000128, 0x4081), "start a cancellable transfer");
+  io.tick(511);
+  expect(io.write16(0x04000128, 0x4001), "clear start before the final clock");
   io.tick(1);
-  expect(interrupts.requested(InterruptSource::serial),
-         "SIO transfer completion requests serial IRQ when enabled");
-  interrupts.write_interrupt_flags(irq_bit(InterruptSource::serial));
-  expect(io.write16(0x04000128, 0x0081), "SIOCNT starts transfer with IRQ disabled");
-  io.tick(552);
-  expect(!interrupts.requested(InterruptSource::serial),
-         "SIO transfer completion does not request IRQ when disabled");
+  expect(!io.sio_transfer_active() && !interrupts.requested(InterruptSource::serial),
+         "cancelled serial transfer has no completion IRQ");
   expect(io.write16(0x04000128, 0x6081), "SIOCNT no-peer multiplayer start is accepted");
   io.tick(0x10000);
   expect(!interrupts.requested(InterruptSource::serial),

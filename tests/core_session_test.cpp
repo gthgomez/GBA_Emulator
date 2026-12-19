@@ -300,6 +300,57 @@ int main() {
   expect(masked_halt->step().instruction == kAddR0R0Imm1,
          "post-Halt guest instruction executes once the BIOS has returned");
 
+  // Clock and wake edges stay separate from the BIOS return estimate.
+  for (const bool call_bios : {false, true}) {
+    for (const bool ime : {false, true}) {
+      auto serial = std::make_unique<CoreSession>();
+      serial->configure_for_game_boot();
+      serial->interrupts().write_interrupt_enable(1U << 7);
+      serial->interrupts().write_ime(ime);
+      expect(serial->memory().write32(halt_caller, 0xEF020000U) &&
+                 serial->memory().write32(halt_caller + 4, kAddR0R0Imm1),
+             "seed serial wake caller");
+      serial->cpu().set_register(Arm7tdmi::kPc, halt_caller + (call_bios ? 0U : 4U));
+      expect(serial->io().write16(0x04000128, 0x4083), "start 8-bit fast serial transfer");
+      if (call_bios) {
+        expect(serial->step().instruction == 0xEF020000U, "call Halt during serial transfer");
+      } else {
+        serial->scheduler().halt_until_interrupt();
+      }
+      const auto serial_wake = serial->step();
+      expect(serial_wake.step && serial_wake.step->irq_serviced == ime &&
+                 serial->scheduler().scheduler_cycles() == 65 &&
+                 serial->interrupts().requested(InterruptSource::serial) &&
+                 !serial->io().sio_transfer_active(),
+             "both Halt paths wake one cycle after the 64th serial clock");
+      const auto saved = serial->scheduler().save_state();
+      expect(saved.hle_work_frames.size() == (call_bios ? 1U : 0U),
+             "raw HALTCNT never acquires a suspended BIOS return");
+      if (call_bios) {
+        expect(saved.hle_work_frames.back().remaining_cycles == (ime ? 40U : 23U),
+               "only an IRQ-serviced serial wake carries the HLE IRQ latency");
+      }
+    }
+  }
+
+  {
+    auto mixed = std::make_unique<CoreSession>();
+    mixed->configure_for_game_boot();
+    mixed->interrupts().write_interrupt_enable((1U << 7) | 1U);
+    mixed->interrupts().write_ime(1);
+    expect(mixed->memory().write32(halt_caller, 0xEF020000U), "seed mixed wake caller");
+    mixed->cpu().set_register(Arm7tdmi::kPc, halt_caller);
+    expect(mixed->step().instruction == 0xEF020000U, "enter Halt before concurrent IRQs");
+    mixed->interrupts().request(InterruptSource::serial);
+    mixed->interrupts().request(InterruptSource::vblank);
+    const auto mixed_wake = mixed->step();
+    const auto saved = mixed->scheduler().save_state();
+    expect(mixed_wake.step && mixed_wake.step->irq_serviced &&
+               saved.hle_work_frames.size() == 1 &&
+               saved.hle_work_frames.back().remaining_cycles == 31U,
+           "simultaneous enabled IRQs use a single generic Halt return");
+  }
+
   {
     auto dma_wake = std::make_unique<CoreSession>();
     dma_wake->configure_for_game_boot();

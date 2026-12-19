@@ -37,6 +37,10 @@ constexpr std::uint32_t kHaltReturnCycles =
 // For an IRQ wake the BIOS additionally reloads r0-r3,r12,lr. The IRQ
 // dispatcher already charges for the SUBS instruction returning to Halt.
 constexpr std::uint32_t kHaltIrqRestoreCycles = 6U + 2U;
+// Residual HLE latency measured from the normal serial IRQ through Halt
+// return. This is an aggregate estimate, not extra serial bit clocks. Keep
+// polling, IF visibility and the raw HALTCNT wake edge independent of HLE.
+constexpr std::uint32_t kHleSerialHaltLatencyCycles = 9U;
 constexpr std::uint32_t kTimerIoBase = 0x04000100U;
 constexpr std::uint32_t kTimerIoEnd = 0x04000110U;
 constexpr std::uint32_t kDispcntIo = 0x04000000U;
@@ -2487,11 +2491,16 @@ std::optional<CoreSchedulerStepResult> CoreScheduler::advance_hle_work() {
     const bool returning_from_swi = !hle_work_frames_.empty() &&
         hle_work_frames_.back().owner_irq_depth == hle_irq_depth() &&
         !hle_work_frames_.back().interrupt_mask;
+    const bool serial_wake = interrupts_.pending_mask() ==
+        (1U << static_cast<std::uint8_t>(InterruptSource::serial));
     const bool irq = service_pending_irq();
     if (irq) {
       reset_auto_irq_latency();
       if (returning_from_swi) {
         hle_work_frames_.back().remaining_cycles += kHaltIrqRestoreCycles;
+        if (serial_wake) {
+          hle_work_frames_.back().remaining_cycles += kHleSerialHaltLatencyCycles;
+        }
       }
     }
     return result(idle + 1, irq);
