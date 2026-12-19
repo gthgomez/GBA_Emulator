@@ -220,13 +220,22 @@ void display_history_snapshot_test() {
   auto& irq = source->interrupts();
   expect(ppu.write_lcd_control(0x04000000, 0x0403), "arm bitmap BG2");
   expect(ppu.write_lcd_control(0x04000022, 0xFF00), "set negative affine row step");
-  ppu.tick(2 * PpuTiming::kCyclesPerLine + 39, irq);
+  // Match the measured layer-enable boundary exercised in ppu_timing_test.
+  constexpr unsigned sample_cycle = 36;
+  ppu.tick(2 * PpuTiming::kCyclesPerLine + sample_cycle - 1, irq);
   expect((ppu.scanline_render_control().dispcnt & 0x0400) == 0, "enable awaits third sample");
-  ppu.tick(1, irq);
-  expect((ppu.scanline_render_control().dispcnt & 0x0400) != 0, "enable matures at the sample");
+  const auto pending = SaveStateCodec::encode(*source);
+  expect(SaveStateCodec::decode_into(*target, pending).status == SaveStateDecodeStatus::ok &&
+             target->state_hash() == source->state_hash(), "restore one cycle before sampling");
+  for (auto* machine : {source.get(), target.get()}) {
+    machine->ppu().tick(1, machine->interrupts());
+    expect((machine->ppu().scanline_render_control().dispcnt & 0x0400) != 0,
+           "enable matures at the sample");
+  }
+  expect(target->state_hash() == source->state_hash(), "third sample survives restore");
   expect(ppu.write_lcd_control(0x04000028, 0x1200), "write current line reference");
   expect(ppu.scanline_render_control().bg_reference_x[2] == 0x1200, "reload current scanline");
-  ppu.tick(PpuTiming::kHblankFlagCycles - 40, irq);
+  ppu.tick(PpuTiming::kHblankFlagCycles - sample_cycle, irq);
   expect(ppu.scanline_render_control().bg_reference_x[2] == 0x1100, "subtract one row step");
   expect(ppu.write_lcd_control(0x04000028, 0x0500), "rewrite during HBlank");
   expect(source->memory().write16(0x07000000, 17), "write sprite attribute before evaluation");
