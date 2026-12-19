@@ -246,7 +246,11 @@ PpuTickEvents PpuTiming::tick(std::uint32_t cycles, InterruptController& interru
     const std::uint32_t step = std::min(cycles, cycles_to_event);
     // Layer enable is sampled early in HDraw and reaches the display two
     // lines later. A cleared DISPCNT bit also gates the compositor directly.
-    constexpr unsigned layer_sample_cycle = 40;
+    // Layer toggle 2 (aac98dc): the IRQ path writing at cycle 17 catches
+    // this line, while the DISPSTAT poll at cycles 36-37 misses it. Use
+    // the latest latch consistent with those traces. The exact edge inside
+    // that interval and the first tile after re-enable remain unresolved.
+    constexpr unsigned layer_sample_cycle = 36;
     const bool before_sample = line_cycle_ < layer_sample_cycle;
     const bool before_capture = line_cycle_ < kVisibleCycles;
     line_cycle_ = static_cast<std::uint16_t>(line_cycle_ + step);

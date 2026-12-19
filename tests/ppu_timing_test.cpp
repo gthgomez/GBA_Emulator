@@ -23,6 +23,21 @@ int main() {
   static_assert(PpuTiming::kCyclesPerLine == 1232, "GBA scanline cycles are fixed");
   static_assert(PpuTiming::kCyclesPerFrame == 280896, "GBA frame cycles are fixed");
 
+  // DISPCNT writes observed in the two paths through toggleLines in
+  // mgba-suite aac98dc. Check output timing without relying on frame hashes.
+  for (unsigned cycle : {17U, 36U, 37U, 48U}) {
+    PpuTiming display;
+    InterruptController irq;
+    display.tick(cycle, irq);
+    expect(display.write_lcd_control(0x04000000, 0x0100), "enable BG0");
+    display.tick(2 * PpuTiming::kCyclesPerLine + PpuTiming::kVisibleCycles - cycle, irq);
+    expect(((display.scanline_render_control().dispcnt & 0x0100) != 0) == (cycle == 17),
+           "only the early enable reaches the second following scanline");
+    display.tick(PpuTiming::kCyclesPerLine, irq);
+    expect((display.scanline_render_control().dispcnt & 0x0100) != 0,
+           "late enable is deferred by one line, never dropped");
+  }
+
   InterruptController interrupts;
   PpuTiming ppu;
 
