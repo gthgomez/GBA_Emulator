@@ -470,6 +470,8 @@ $coreTests = @(
             "src\core\keypad.cpp",
             "src\core\memory_bus.cpp",
             "src\core\ppu_background.cpp",
+            "src\core\ppu_renderer.cpp",
+            "src\core\ppu_sprites.cpp",
             "src\core\ppu_timing.cpp",
             "src\core\save_state_codec.cpp",
             "src\core\timers.cpp",
