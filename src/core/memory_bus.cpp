@@ -811,13 +811,17 @@ std::optional<std::uint32_t> MemoryBus::open_bus_latch() const {
 }
 
 std::uint64_t MemoryBus::state_hash() const {
+  return compute_state_hash(true);
+}
+
+std::uint64_t MemoryBus::compute_state_hash(bool include_rom) const {
   StateHasher hasher;
   hasher.add_bytes(ewram_);
   hasher.add_bytes(iwram_);
   hasher.add_bytes(palette_);
   hasher.add_bytes(vram_);
   hasher.add_bytes(oam_);
-  hasher.add_bytes(rom_bytes());
+  if (include_rom) hasher.add_bytes(rom_bytes());
   hasher.add_u8(static_cast<std::uint8_t>(game_pak_save_type_));
   hasher.add_u8(static_cast<std::uint8_t>(flash_command_state_));
   hasher.add_u8(flash_id_mode_ ? 1U : 0U);

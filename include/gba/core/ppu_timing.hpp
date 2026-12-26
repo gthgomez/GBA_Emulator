@@ -74,7 +74,7 @@ class PpuTiming {
 
   [[nodiscard]] std::uint16_t dispstat() const;
   [[nodiscard]] std::uint16_t vcount() const;
-  [[nodiscard]] std::uint16_t line_cycle() const;
+  [[nodiscard]] std::uint16_t line_cycle() const { return line_cycle_; }
   [[nodiscard]] std::uint32_t frame_cycle() const;
   [[nodiscard]] std::uint8_t vcount_setting() const;
   [[nodiscard]] bool vblank() const;

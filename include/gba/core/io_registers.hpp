@@ -58,7 +58,7 @@ class IoRegisters {
   // Serial-transfer progress, exposed so the IntrWait batching loop can bound
   // its device-advance chunks by the serial completion edge (otherwise a chunk
   // can overshoot it and delay the observed transfer-complete cycle).
-  [[nodiscard]] bool sio_transfer_active() const;
+  [[nodiscard]] bool sio_transfer_active() const { return sio_transfer_active_; }
   [[nodiscard]] std::uint32_t sio_transfer_cycles_remaining() const;
   [[nodiscard]] std::optional<std::uint16_t> read16(std::uint32_t address) const;
   [[nodiscard]] std::optional<std::uint32_t> read32(std::uint32_t address) const;

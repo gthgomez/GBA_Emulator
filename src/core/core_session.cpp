@@ -235,9 +235,13 @@ std::uint64_t CoreSession::state_generation() const {
 }
 
 std::uint64_t CoreSession::state_hash() const {
+  return compute_state_hash(true);
+}
+
+std::uint64_t CoreSession::compute_state_hash(bool include_rom) const {
   StateHasher hasher;
   hasher.add_u64(cpu_.state_hash());
-  hasher.add_u64(memory_.state_hash());
+  hasher.add_u64(memory_.compute_state_hash(include_rom));
   hasher.add_u64(interrupts_.state_hash());
   hasher.add_u64(timers_.state_hash());
   hasher.add_u64(dma_.state_hash());

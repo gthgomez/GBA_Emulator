@@ -331,9 +331,6 @@ void IoRegisters::tick(std::uint32_t cycles) {
   }
 }
 
-bool IoRegisters::sio_transfer_active() const {
-  return sio_transfer_active_;
-}
 
 std::uint32_t IoRegisters::sio_transfer_cycles_remaining() const {
   return sio_transfer_cycles_remaining_;

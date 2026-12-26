@@ -8,7 +8,6 @@ namespace gba::core {
 namespace {
 
 constexpr std::uint16_t kWritableMask = 0x7FFF;
-constexpr std::uint16_t kPrefetchBit = 0x4000;
 constexpr std::array<std::uint8_t, 4> kFirstAccessWaitStates{4, 3, 2, 8};
 
 [[nodiscard]] std::uint8_t bits(std::uint16_t value, std::uint8_t shift,
@@ -68,9 +67,6 @@ GamePakWaitStates WaitStateControl::rom_wait_states(CartridgeWindow window) cons
   return {0, 0, prefetch_enabled()};
 }
 
-bool WaitStateControl::prefetch_enabled() const {
-  return (control_ & kPrefetchBit) != 0;
-}
 
 PhiTerminalOutput WaitStateControl::phi_terminal_output() const {
   return static_cast<PhiTerminalOutput>(bits(control_, 11, 0x3U));

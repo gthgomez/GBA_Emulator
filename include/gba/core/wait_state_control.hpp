@@ -31,7 +31,7 @@ class WaitStateControl {
   [[nodiscard]] std::uint16_t read_control() const;
   [[nodiscard]] std::uint8_t save_wait_states() const;
   [[nodiscard]] GamePakWaitStates rom_wait_states(CartridgeWindow window) const;
-  [[nodiscard]] bool prefetch_enabled() const;
+  [[nodiscard]] bool prefetch_enabled() const { return (control_ & 0x4000U) != 0; }
   [[nodiscard]] PhiTerminalOutput phi_terminal_output() const;
   [[nodiscard]] std::uint64_t state_hash() const;
 

@@ -1,4 +1,5 @@
 #include "gba/core/core_session.hpp"
+#include "gba/core/rewind_history.hpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -34,6 +35,44 @@ int main() {
   constexpr std::uint16_t kThumbSwiHalt = 0xDF02U;
   constexpr std::uint16_t kHblankIrqBit =
       static_cast<std::uint16_t>(1U << static_cast<std::uint8_t>(InterruptSource::hblank));
+
+  for (const std::size_t size : {16U << 20, (16U << 20) + 2U, 32U << 20}) {
+    auto live = std::make_unique<CoreSession>();
+    gba::core::RewindHistory history;
+    std::vector<std::uint8_t> image(size);
+    image.back() = 0xA5;
+    expect(!history.capture(*live), "cannot rewind without a cartridge");
+    expect(live->memory().load_game_pak_rom(image) &&
+               live->memory().configure_game_pak_save(GamePakSaveType::flash128k),
+           "load large cartridge with 128 KiB Flash");
+    expect(live->memory().read8(kProgramBase + size - 1) == 0xA5,
+           "last cartridge byte is visible");
+    for (unsigned i = 0; i < 15; ++i) {
+      expect(live->set_input_mask(i) && history.capture(*live), "capture gameplay input");
+      expect(history.count() <= 12 && history.bytes() <= 8U * 1024U * 1024U,
+             "history remains bounded");
+    }
+    const auto target = live->state_hash();
+    expect(history.count() == 12 && !history.restore(*live, 13) &&
+               !history.restore(*live, 0), "reject invalid point indices");
+    expect(live->set_input_mask(24) && history.capture(*live) &&
+               history.restore(*live, 2) && history.count() == 10 &&
+               live->state_hash() == target, "restore exact state and discard future");
+    expect(live->set_input_mask(42) && history.capture(*live) &&
+               live->set_input_mask(0) && history.restore(*live, 1) &&
+               live->keypad().pressed_mask() == 42, "input on new branch");
+    expect(live->memory().configure_game_pak_save(GamePakSaveType::sram32k) &&
+               !history.restore(*live, 1), "reject changed protocol");
+    image.back() ^= 1;
+    expect(live->memory().load_game_pak_rom(image) &&
+               live->memory().configure_game_pak_save(GamePakSaveType::flash128k) &&
+               !history.restore(*live, 1) && history.count() == 10 &&
+               live->memory().read8(kProgramBase + size - 1) == 0xA4,
+           "reject different cartridge without mutation");
+    expect(history.capture(*live) && history.count() == 1, "drop stale cartridge history");
+    history.clear();
+    expect(!history.count() && !history.bytes(), "release retained storage");
+  }
 
   CoreSession session;
   expect(session.state_hash() == session.state_hash(), "state hash is stable");

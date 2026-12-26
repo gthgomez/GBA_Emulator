@@ -82,6 +82,9 @@ class CoreSession {
   [[nodiscard]] std::uint64_t state_hash() const;
 
  private:
+  friend class RewindHistory;
+  [[nodiscard]] std::uint64_t compute_state_hash(bool include_rom) const;
+
   Arm7tdmi cpu_;
   MemoryBus memory_;
   InterruptController interrupts_;

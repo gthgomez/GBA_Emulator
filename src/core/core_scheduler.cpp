@@ -1471,11 +1471,10 @@ CoreDeviceTickResult CoreScheduler::advance_devices(std::uint32_t cycles) {
   // delivery or blanking DMA. Only timers 0 and 1 can request FIFO DMA,
   // and each can advance at most once per CPU clock, including cascades.
   if (cycles && cycles < cycles_to_raster_edge(ppu_.line_cycle()) &&
-      !dma_.immediate_pending() && timers_.counter(0) + cycles < 0x10000U &&
-      timers_.counter(1) + cycles < 0x10000U) {
+      !dma_.immediate_pending() && !timers_.can_overflow_audio_timer(cycles)) {
     const bool irq_before = interrupts_.irq_line_active() && !cpu_.irq_disabled();
     const auto timers = timers_.tick(cycles, interrupts_);
-    if (io_) io_->tick(cycles);
+    if (io_ && io_->sio_transfer_active()) io_->tick(cycles);
     memory_.advance_cartridge_clock(cycles);
     (void)ppu_.tick(cycles, interrupts_);
     const auto audio = apu_.tick(cycles);
@@ -1588,8 +1587,7 @@ CoreDeviceTickResult CoreScheduler::advance_devices_with_dma(std::uint32_t cycle
     // A FIFO request can change bus ownership at either audio timer edge.
     // At most one count elapses per CPU cycle, even in cascade mode.
     if (interval > 1 && apu_.master_enabled() &&
-        (timers_.counter(0) + interval >= 0x10000U ||
-         timers_.counter(1) + interval >= 0x10000U)) {
+        timers_.can_overflow_audio_timer(interval)) {
       interval = std::min(interval, intr_wait_timer_horizon_cycles(0x0018));
     }
     if (!dma_interval && dma_.immediate_pending()) {
@@ -1864,11 +1862,13 @@ CoreSchedulerStepResult CoreScheduler::step_arm(
   if (data_access.has_value()) {
     pre_access_cycles = io_store_pre_access_cycles(data_access.value());
   }
-  pre_access_cycles = adjust_slow_timer_load_pre_access_cycles(
-      pre_access_cycles, data_access, timer_io_access, spaced_timer_io_access,
-      timer_io_gap_cycles, return_latency_pending_before_pre_access,
-      hle_irq_post_return_chain_active_,
-      interrupts_.requested(InterruptSource::timer0), timers_);
+  if (timer_io_access) {
+    pre_access_cycles = adjust_slow_timer_load_pre_access_cycles(
+        pre_access_cycles, data_access, timer_io_access, spaced_timer_io_access,
+        timer_io_gap_cycles, return_latency_pending_before_pre_access,
+        hle_irq_post_return_chain_active_,
+        interrupts_.requested(InterruptSource::timer0), timers_);
+  }
   const std::optional<CoreDataAccessTrace> data_access_trace =
       data_access.has_value()
           ? std::optional<CoreDataAccessTrace>{CoreDataAccessTrace{
@@ -2064,11 +2064,13 @@ CoreSchedulerStepResult CoreScheduler::step_thumb(
   if (data_access.has_value()) {
     pre_access_cycles = io_store_pre_access_cycles(data_access.value());
   }
-  pre_access_cycles = adjust_slow_timer_load_pre_access_cycles(
-      pre_access_cycles, data_access, timer_io_access, spaced_timer_io_access,
-      timer_io_gap_cycles, return_latency_pending_before_pre_access,
-      hle_irq_post_return_chain_active_,
-      interrupts_.requested(InterruptSource::timer0), timers_);
+  if (timer_io_access) {
+    pre_access_cycles = adjust_slow_timer_load_pre_access_cycles(
+        pre_access_cycles, data_access, timer_io_access, spaced_timer_io_access,
+        timer_io_gap_cycles, return_latency_pending_before_pre_access,
+        hle_irq_post_return_chain_active_,
+        interrupts_.requested(InterruptSource::timer0), timers_);
+  }
   const std::optional<CoreDataAccessTrace> data_access_trace =
       data_access.has_value()
           ? std::optional<CoreDataAccessTrace>{CoreDataAccessTrace{

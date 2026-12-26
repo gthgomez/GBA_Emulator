@@ -339,6 +339,10 @@ class MemoryBus {
   void register_ram_reset(std::uint32_t flags);
 
  private:
+  friend class RewindHistory;
+  friend class CoreSession;
+  [[nodiscard]] std::uint64_t compute_state_hash(bool include_rom) const;
+
   std::array<std::uint8_t, kEwramSize> ewram_;
   std::array<std::uint8_t, kIwramSize> iwram_;
   std::array<std::uint8_t, kPaletteSize> palette_;

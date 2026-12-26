@@ -326,9 +326,6 @@ std::uint16_t PpuTiming::vcount() const {
   return line_;
 }
 
-std::uint16_t PpuTiming::line_cycle() const {
-  return line_cycle_;
-}
 
 std::uint32_t PpuTiming::frame_cycle() const {
   return static_cast<std::uint32_t>(line_) * kCyclesPerLine + line_cycle_;

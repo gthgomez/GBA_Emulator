@@ -54,6 +54,13 @@ class Timers {
   [[nodiscard]] State save_state() const;
   [[nodiscard]] bool load_state(const State& state);
 
+  // Only timers 0 and 1 can drive a FIFO request. Even a cascade can
+  // advance at most once per CPU cycle. Equality must take the slow path.
+  [[nodiscard]] bool can_overflow_audio_timer(std::uint32_t cycles) const {
+    return cycles >= 0x10000U - timers_[0].counter ||
+           cycles >= 0x10000U - timers_[1].counter;
+  }
+
   [[nodiscard]] std::uint16_t counter(std::size_t index) const;
   [[nodiscard]] std::uint16_t reload(std::size_t index) const;
   [[nodiscard]] std::uint16_t control(std::size_t index) const;
