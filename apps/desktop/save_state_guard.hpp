@@ -26,13 +26,10 @@ enum class SaveStateLoadStatus : std::uint8_t {
   wrong_save_type,  // would replace the host's selected backup protocol
 };
 
-// Decodes `blob` into `scratch` and commits it into `live` only when it both
-// decodes successfully and matches the ROM and save type of `live`.
-//
-// `live` is never mutated on failure: decode_into() itself is transactional,
-// and the ROM-identity check runs against `scratch` before any commit.
-inline SaveStateLoadStatus load_save_state_for_session(
-    gba::core::CoreSession& live, const std::vector<std::uint8_t>& blob,
+// Decode and validate against the active cartridge. The caller can preserve
+// newer battery progress before it applies the prepared machine.
+inline SaveStateLoadStatus prepare_save_state_for_session(
+    const gba::core::CoreSession& live, const std::vector<std::uint8_t>& blob,
     gba::core::CoreSession& scratch) {
   const gba::core::SaveStateDecodeResult decoded =
       gba::core::SaveStateCodec::decode_into(scratch, blob);
@@ -46,7 +43,6 @@ inline SaveStateLoadStatus load_save_state_for_session(
   if (scratch.memory().game_pak_save_type() != live.memory().game_pak_save_type()) {
     return SaveStateLoadStatus::wrong_save_type;
   }
-  live.load_state(scratch.save_state());
   return SaveStateLoadStatus::ok;
 }
 

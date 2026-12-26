@@ -14,6 +14,7 @@
 #include "desktop_app.hpp"
 #include "desktop_persistence.hpp"
 #include "desktop_rom_file.hpp"
+#include "rom_identity.hpp"
 #include "save_type_selection.hpp"
 #include "gba/core/save_state_codec.hpp"
 
@@ -25,7 +26,6 @@
 #include <cctype>
 #include <chrono>
 #include <cstdint>
-#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -73,6 +73,7 @@ struct CliOptions {
   std::string switch_to_path;
   std::string window_screenshot_path;
   std::string save_directory;
+  std::string import_save_path;
   std::optional<gba::core::GamePakSaveType> save_type_override;
 };
 
@@ -92,6 +93,7 @@ struct InputEvent {
       "  --save-type TYPE                    initial ROM backup type (default auto)\n"
       "    auto|none|sram32k|flash64k|flash128k|eeprom512|eeprom8k\n"
       "  --load-state PATH                   load a checkpoint before play\n"
+      "  --import-save PATH                  import a raw save into an unused slot\n"
       "\n"
       "Headless lab mode:\n"
       "  --headless                          run deterministically without a window\n"
@@ -114,7 +116,7 @@ struct InputEvent {
       "  --switch-after N                    switch to --switch-to ROM after N frames\n"
       "  --switch-to PATH                    ROM used by --switch-after\n"
       "  --window-screenshot PATH            capture the presented window to PNG\n"
-      "  --save-directory DIR                store .sav/.state files in DIR\n",
+      "  --save-directory DIR                store ROM-and-type keyed files in DIR\n",
       stderr);
   std::exit(exit_code);
 }
@@ -169,6 +171,8 @@ CliOptions parse_cli(int argc, char** argv) {
       opts.window_screenshot_path = next_path();
     } else if (arg == "--save-directory") {
       opts.save_directory = next_path();
+    } else if (arg == "--import-save") {
+      opts.import_save_path = next_path();
     } else if (arg == "--frames") {
       opts.frames = next_u32();
     } else if (arg == "--max-steps-per-frame") {
@@ -219,6 +223,11 @@ CliOptions parse_cli(int argc, char** argv) {
     std::cerr << "gba-desktop: --load-state requires a ROM (--rom <path.gba>)\n";
     usage(2);
   }
+  if (!opts.import_save_path.empty() &&
+      (!rom_seen || opts.headless || !opts.load_state_input.empty())) {
+    std::cerr << "gba-desktop: --import-save requires a ROM in play mode without --load-state\n";
+    usage(2);
+  }
   if (!rom_seen && opts.save_type_override) {
     std::cerr << "gba-desktop: --save-type requires a ROM (--rom <path.gba>)\n";
     usage(2);
@@ -231,115 +240,6 @@ CliOptions parse_cli(int argc, char** argv) {
 // Hashing: SHA-256 for ROM identity, CRC32/FNV-1a for run evidence. These are
 // host-side artifact concerns and intentionally do not live in the core.
 // ---------------------------------------------------------------------------
-
-constexpr std::uint32_t rotr32(std::uint32_t v, int s) {
-  return (v >> s) | (v << (32 - s));
-}
-
-class Sha256 {
- public:
-  void update(const std::uint8_t* data, std::size_t length) {
-    total_length_ += length;
-    while (length > 0) {
-      const std::size_t take = std::min(length, std::size_t{64} - buffer_length_);
-      std::memcpy(buffer_.data() + buffer_length_, data, take);
-      buffer_length_ += take;
-      data += take;
-      length -= take;
-      if (buffer_length_ == 64) {
-        process_block(buffer_.data());
-        buffer_length_ = 0;
-      }
-    }
-  }
-
-  std::array<std::uint8_t, 32> digest() {
-    const std::uint64_t bit_length = total_length_ * 8;
-    const std::uint8_t one = 0x80;
-    update(&one, 1);
-    const std::uint8_t zero = 0x00;
-    while (buffer_length_ != 56) {
-      update(&zero, 1);
-    }
-    std::array<std::uint8_t, 8> length_bytes{};
-    for (std::size_t i = 0; i < 8; ++i) {
-      length_bytes[i] = static_cast<std::uint8_t>(bit_length >> (56 - i * 8));
-    }
-    // Direct block write so the total-length accounting is not disturbed.
-    std::memcpy(buffer_.data() + 56, length_bytes.data(), 8);
-    process_block(buffer_.data());
-    buffer_length_ = 0;
-    std::array<std::uint8_t, 32> out{};
-    for (std::size_t i = 0; i < 8; ++i) {
-      out[i * 4 + 0] = static_cast<std::uint8_t>(state_[i] >> 24);
-      out[i * 4 + 1] = static_cast<std::uint8_t>(state_[i] >> 16);
-      out[i * 4 + 2] = static_cast<std::uint8_t>(state_[i] >> 8);
-      out[i * 4 + 3] = static_cast<std::uint8_t>(state_[i]);
-    }
-    return out;
-  }
-
- private:
-  void process_block(const std::uint8_t* block) {
-    static constexpr std::uint32_t kRoundConstants[64] = {
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
-        0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
-        0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
-        0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
-        0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
-        0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
-        0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
-        0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
-    std::array<std::uint32_t, 64> w{};
-    for (std::size_t i = 0; i < 16; ++i) {
-      w[i] = (static_cast<std::uint32_t>(block[i * 4]) << 24) |
-             (static_cast<std::uint32_t>(block[i * 4 + 1]) << 16) |
-             (static_cast<std::uint32_t>(block[i * 4 + 2]) << 8) |
-             static_cast<std::uint32_t>(block[i * 4 + 3]);
-    }
-    for (std::size_t i = 16; i < 64; ++i) {
-      const std::uint32_t s0 =
-          rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
-      const std::uint32_t s1 =
-          rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
-      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-    }
-    std::uint32_t a = state_[0], b = state_[1], c = state_[2], d = state_[3];
-    std::uint32_t e = state_[4], f = state_[5], g = state_[6], h = state_[7];
-    for (std::size_t i = 0; i < 64; ++i) {
-      const std::uint32_t s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
-      const std::uint32_t ch = (e & f) ^ (~e & g);
-      const std::uint32_t t1 = h + s1 + ch + kRoundConstants[i] + w[i];
-      const std::uint32_t s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
-      const std::uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-      const std::uint32_t t2 = s0 + maj;
-      h = g; g = f; f = e; e = d + t1;
-      d = c; c = b; b = a; a = t1 + t2;
-    }
-    state_[0] += a; state_[1] += b; state_[2] += c; state_[3] += d;
-    state_[4] += e; state_[5] += f; state_[6] += g; state_[7] += h;
-  }
-
-  std::array<std::uint32_t, 8> state_{0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-                                      0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
-  std::array<std::uint8_t, 64> buffer_{};
-  std::size_t buffer_length_ = 0;
-  std::uint64_t total_length_ = 0;
-};
-
-std::string hex_fixed(const std::uint8_t* data, std::size_t length) {
-  static constexpr char kDigits[] = "0123456789abcdef";
-  std::string out;
-  out.reserve(length * 2);
-  for (std::size_t i = 0; i < length; ++i) {
-    out.push_back(kDigits[data[i] >> 4]);
-    out.push_back(kDigits[data[i] & 0x0F]);
-  }
-  return out;
-}
 
 std::uint32_t framebuffer_crc32(const std::uint16_t* pixels, std::size_t count) {
   std::uint32_t crc = 0xFFFFFFFFu;
@@ -367,7 +267,7 @@ std::string hex32(std::uint32_t value) {
   for (std::size_t i = 0; i < 4; ++i) {
     bytes[i] = static_cast<std::uint8_t>(value >> (24 - i * 8));
   }
-  return hex_fixed(bytes.data(), 4);
+  return gba::desktop::hex_fixed(bytes.data(), 4);
 }
 
 std::string hex64(std::uint64_t value) {
@@ -375,7 +275,7 @@ std::string hex64(std::uint64_t value) {
   for (std::size_t i = 0; i < 8; ++i) {
     bytes[i] = static_cast<std::uint8_t>(value >> (56 - i * 8));
   }
-  return hex_fixed(bytes.data(), 8);
+  return gba::desktop::hex_fixed(bytes.data(), 8);
 }
 
 // ---------------------------------------------------------------------------
@@ -623,9 +523,7 @@ int run_headless(const CliOptions& opts) {
     events = parse_input_script(std::string(script.begin(), script.end()));
   }
 
-  Sha256 sha;
-  sha.update(rom.data(), rom.size());
-  const std::string rom_sha256 = hex_fixed(sha.digest().data(), 32);
+  const std::string rom_sha256 = gba::desktop::rom_sha256(rom);
 
   // Keep the large runtime off the host stack; save-state encoding also needs
   // substantial temporary space, especially with cross-module optimization.
@@ -878,6 +776,7 @@ int main(int argc, char** argv) {
     host.switch_to_path = opts.switch_to_path;
     host.window_screenshot_path = opts.window_screenshot_path;
     host.save_directory = opts.save_directory;
+    host.import_save_path = opts.import_save_path;
     host.save_type_override = opts.save_type_override;
     return gba::desktop::DesktopApp(host).run();
   }

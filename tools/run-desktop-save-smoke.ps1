@@ -114,7 +114,9 @@ try {
     New-Fixture "sram" $undumpableRom
     $roSaves = Join-Path $labDir "undumpable-saves"
     New-Item -ItemType Directory -Force -Path $roSaves | Out-Null
-    [System.IO.File]::WriteAllBytes((Join-Path $roSaves "undumpable.gba.sav"),
+    $undumpableHash = (Get-FileHash -LiteralPath $undumpableRom).Hash.ToLowerInvariant()
+    $undumpableSave = Join-Path $roSaves "$undumpableHash.sram32k.sav"
+    [System.IO.File]::WriteAllBytes($undumpableSave,
         [System.Text.Encoding]::ASCII.GetBytes("JUNK!"))
     Invoke-Icacls @("$roSaves", "/deny", "${env:USERNAME}:(W)") "deny"
     try {
@@ -130,11 +132,11 @@ try {
             Get-Content $undumpableLog
             exit 1
         }
-        if ((Get-Content -Raw (Join-Path $roSaves "undumpable.gba.sav")) -ne "JUNK!") {
+        if ((Get-Content -Raw -LiteralPath $undumpableSave) -ne "JUNK!") {
             Write-Host "run-desktop-save-smoke: FAIL (original rejected save was modified)"
             exit 1
         }
-        if (Test-Path (Join-Path $roSaves "undumpable.gba.sav.rejected")) {
+        if (Test-Path -LiteralPath "$undumpableSave.rejected") {
             Write-Host "run-desktop-save-smoke: FAIL (unexpected backup appeared in a read-only directory)"
             exit 1
         }
@@ -150,7 +152,8 @@ try {
     $sdir = Join-Path $labDir "custom-saves"
     & $exe --rom $sdirRom --save-directory $sdir --quit-after 20 *> $null
     if ($LASTEXITCODE -ne 0) { Write-Host "run-desktop-save-smoke: FAIL (save-directory run exit $LASTEXITCODE)"; exit 1 }
-    Assert-Save (Join-Path $sdir "savedir.gba.sav") 32768 0
+    $saveDirHash = (Get-FileHash -LiteralPath $sdirRom).Hash.ToLowerInvariant()
+    Assert-Save (Join-Path $sdir "$saveDirHash.sram32k.sav") 32768 0
     Write-Host "  assert ok: --save-directory created and used"
 
     # 6) A ROM switch must be REFUSED when the outgoing save cannot be

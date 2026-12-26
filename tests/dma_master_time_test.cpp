@@ -19,6 +19,46 @@ int main() {
 
   constexpr std::uint16_t kThumbNop = 0x46C0U;
 
+  // Compare one full raster interval (general scheduler) with short
+  // intervals between DMA edges. The latter must still deliver serial
+  // completion, timer 2 IRQs and timer 3 cascades, audio, and HBlank DMA.
+  {
+    auto session = std::make_unique<CoreSession>();
+    session->configure_for_game_boot();
+    session->apu().write_soundcnt_x(0x80);
+    session->timers().write_reload(2, 0xFF80);
+    session->timers().write_control(2, 0xC0);
+    session->timers().write_reload(3, 0xFFFE);
+    session->timers().write_control(3, 0x84);
+    session->interrupts().write_interrupt_enable(irq_bit(InterruptSource::timer2));
+    session->interrupts().write_ime(1);
+    expect(session->io().write16(0x04000128, 0x4081), "start eight-bit serial transfer");
+    expect(session->memory().write16(0x02000000, 0xBEEF), "seed HBlank source");
+    session->dma().write_source(0, 0x02000000);
+    session->dma().write_destination(0, 0x03000000);
+    session->dma().write_word_count(0, 1);
+    session->dma().write_control(0, 0xA000);
+    auto initial = std::make_unique<gba::core::CoreSessionState>();
+    session->save_state_into(*initial);
+    const auto whole = session->scheduler().advance_devices(PpuTiming::kHblankFlagCycles);
+    const auto expected = session->state_hash();
+    expect(whole.triggered_dma.channels_executed == 1 &&
+               session->interrupts().requested(InterruptSource::serial) &&
+               session->interrupts().requested(InterruptSource::timer2) &&
+               session->timers().overflow_count_at(3) != 0,
+           "whole interval exercises serial, timer, cascade and HBlank events");
+    session->load_state(*initial);
+    for (const auto edge : {PpuTiming::kVisibleCycles, PpuTiming::kHblankFlagCycles}) {
+      const auto before = edge - session->ppu().line_cycle() - 1U;
+      const auto short_tick = session->scheduler().advance_devices(before);
+      expect(short_tick.cycles == before && !short_tick.triggered_dma.channels_executed,
+             "no premature DMA on an interior interval");
+      (void)session->scheduler().advance_devices(1);
+    }
+    expect(session->state_hash() == expected,
+           "interior and raster-edge advances preserve complete machine state");
+  }
+
   // ==================================================================
   // Test 1 — HBlank DMA: scheduler includes bus_cycles; timer invariant
   //
@@ -277,6 +317,75 @@ int main() {
            "CPU PC unchanged during immediate DMA");
     expect(session->cpu().register_value(0) == r0_before,
            "CPU registers unchanged during immediate DMA");
+  }
+
+  // ==================================================================
+  // Test 5 — immediate DMA startup delay leaves the adjacent I/O load
+  // ==================================================================
+  {
+    auto session = std::make_unique<CoreSession>();
+    session->reset();
+    session->bios().set_mode(gba::core::BiosExecutionMode::hle);
+    session->timers().write_reload(0, 0);
+    session->timers().write_control(0, 0x0080U);
+    expect(session->memory().write16(0x03000100U, 0xBEEFU),
+           "startup-delay DMA source seeded");
+    session->dma().write_source(0, 0x03000100U);
+    session->dma().write_destination(0, 0x03000200U);
+    session->dma().write_word_count(0, 1);
+    session->dma().write_control(0, 0x8000U);
+
+    const auto before_start = session->scheduler().advance_devices(2U);
+    expect(before_start.immediate_dma.channels_executed == 0,
+           "immediate DMA waits until three startup cycles have elapsed");
+    expect(session->timers().counter(0) == 2U,
+           "timer includes the two cycles before DMA takeover");
+
+    session->cpu().set_register(1, 0x04000100U);
+    constexpr std::uint32_t kLdrhR0FromR1 = 0xE1D100B0U;
+    const auto load = session->scheduler().step_arm(kLdrhR0FromR1);
+    expect(load.cpu_step.status == gba::core::ExecuteStatus::executed,
+           "adjacent timer halfword load executes during startup window");
+    expect(session->cpu().register_value(0) == 2U,
+           "adjacent timer load samples the pre-takeover value");
+    expect(load.devices.immediate_dma.channels_executed == 1U,
+           "DMA takes over when its three-cycle startup delay expires");
+    expect(load.immediate_dma.channels_executed == 1U &&
+               load.immediate_dma.bus_cycles == load.devices.immediate_dma.bus_cycles,
+           "step result preserves the immediate-DMA classification");
+    expect(session->memory().read16(0x03000200U).value_or(0) == 0xBEEFU,
+           "delayed immediate DMA transfers after takeover");
+  }
+
+  // The ROM fetch timing path may consume the startup window before the
+  // instruction body runs; its immediate-DMA result must survive the wrapper.
+  {
+    auto session = std::make_unique<CoreSession>();
+    session->reset();
+    std::vector<std::uint8_t> rom(256, 0);
+    put_rom_halfword(rom, 0, 0x0001U);
+    put_rom_halfword(rom, 2, 0xE280U);
+    put_rom_halfword(rom, 4, 0x0001U);
+    put_rom_halfword(rom, 6, 0xE280U);
+    expect(session->memory().load_game_pak_rom(rom), "DMA fetch-timing ROM loads");
+    session->waitcnt().write_control(
+        gba::core::WaitStateControl::kStandardGamePakSetting);
+    session->cpu().set_register(Arm7tdmi::kPc, 0x08000000U);
+    expect(session->memory().write32(0x03000100U, 0x12345678U),
+           "fetch-timing DMA source seeded");
+    session->dma().write_source(0, 0x03000100U);
+    session->dma().write_destination(0, 0x03000200U);
+    session->dma().write_word_count(0, 1);
+    session->dma().write_control(0, 0x8400U);
+
+    const auto fetched = session->step();
+    expect(fetched.step.has_value() && fetched.fetch_cycles >= 3U,
+           "ROM fetch advances through the immediate-DMA startup edge");
+    expect(fetched.step->immediate_dma.channels_executed == 1U &&
+               fetched.step->devices.immediate_dma.channels_executed == 1U,
+           "fetch wrapper preserves the immediate-DMA result without reclassifying it");
+    expect(session->memory().read32(0x03000200U).value_or(0) == 0x12345678U,
+           "fetch-triggered immediate DMA completes once");
   }
 
   std::cout << "dma_master_time_test: PASS\n";

@@ -6,8 +6,18 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 
 namespace gba::core {
+
+// Timed text fetch history. Index zero is transparent in either color mode.
+struct TextFetchState {
+  std::array<std::uint16_t, 4> enabled_at{};
+  std::array<std::array<std::uint8_t, 8>, 4> tile{};
+  [[nodiscard]] bool active() const {
+    return enabled_at != decltype(enabled_at){} || tile != decltype(tile){};
+  }
+};
 
 struct PpuRenderControl {
   std::uint16_t dispcnt;
@@ -30,6 +40,11 @@ struct PpuRenderControl {
   std::array<std::uint32_t, 4> bg_reference_x{};
   std::array<std::uint32_t, 4> bg_reference_y{};
   std::uint16_t mosaic = 0;
+  bool current_affine_origins = false;
+  // Timed scanlines supply the vertical comparator state. Static diagnostic
+  // renders have only the register rectangle.
+  std::optional<std::uint8_t> vertical_window_mask{};
+  TextFetchState text{};
 };
 
 struct PpuRenderStats {
@@ -56,7 +71,8 @@ class PpuRenderer {
   void clear(std::uint16_t color = 0);
   [[nodiscard]] PpuRenderStats render_scanline(const MemoryBus& memory,
                                                const PpuRenderControl& control,
-                                               std::uint16_t scanline);
+                                               std::uint16_t scanline,
+                                               const MemoryBus::Oam* evaluated_oam = nullptr);
   [[nodiscard]] std::uint16_t pixel(std::uint16_t x, std::uint16_t y) const;
   [[nodiscard]] const Framebuffer& framebuffer() const;
 

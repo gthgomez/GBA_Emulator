@@ -74,6 +74,7 @@ class CoreSession {
   [[nodiscard]] bool set_input_mask(std::uint16_t pressed_mask);
 
   [[nodiscard]] CoreSessionState save_state() const;
+  void save_state_into(CoreSessionState& state) const;
   void load_state(const CoreSessionState& state);
   // Host presentation invalidation; deliberately excluded from serialization
   // and state hashes. Changes even when a restore has identical guest cycles.

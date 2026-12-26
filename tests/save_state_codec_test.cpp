@@ -14,6 +14,217 @@
 #include "test_helpers.hpp"
 
 namespace {
+void eeprom_dma_round_trip() {
+  using namespace gba::core;
+  constexpr std::uint32_t serial = 0x0DFFFF00, buffer = 0x02000100;
+  const std::array<std::uint8_t, 8> pattern{0xCD, 0x12, 0x42, 0, 0xFF, 0x01, 0x80, 0x69};
+  // The SDK marker does not identify capacity. Exercise an explicit small
+  // backing and both address widths on the automatically selected backing.
+  for (unsigned trial : {0U, 1U, 2U}) {
+    auto source = std::make_unique<CoreSession>();
+    auto restored = std::make_unique<CoreSession>();
+    auto& bus = source->memory();
+    const bool small = trial != 2;
+    std::vector<std::uint8_t> rom(small ? 256 : 0x01000002, 0);
+    for (char c : std::string_view("EEPROM_V124")) rom.push_back(c);
+    expect(bus.load_game_pak_rom(rom) && bus.detect_game_pak_save_type() == GamePakSaveType::eeprom8k,
+           "EEPROM marker defaults to backing large enough for both protocols");
+    const auto type = trial == 0 ? GamePakSaveType::eeprom512 : *bus.detect_game_pak_save_type();
+    expect(bus.configure_game_pak_save(type), "EEPROM backing configured");
+    expect(bus.read16(0x0D000000) == (small ? 1 : 0) && bus.read16(serial) == 1,
+           "large ROM only maps the final 256 bytes to EEPROM");
+    auto transfer = [&](CoreSession& machine, bool request, unsigned count,
+                        std::uint32_t port = 0x0DFFFF00) {
+      auto& dma = machine.dma();
+      dma.write_source(3, request ? buffer : port);
+      dma.write_destination(3, request ? port : buffer);
+      dma.write_word_count(3, count);
+      dma.write_control(3, 0x8000);
+      const auto burst = machine.scheduler().advance_devices(3).immediate_dma;
+      expect(burst.units_transferred == count && burst.bus_cycles > count &&
+                 !burst.unsupported_request && !dma.enabled(3), "complete DMA3 serial burst");
+    };
+    const unsigned width = small ? 6 : 14;
+    const unsigned block = small ? 63 : 1023;
+    auto send = [&](bool read, bool stop = false) {
+      unsigned n = 0;
+      auto bit = [&](unsigned b) {
+        expect(bus.write16(buffer + 2 * n++, 0xA55A | (b & 1)), "write serial bit to EWRAM");
+      };
+      bit(1);
+      bit(read);
+      for (unsigned i = width; i > 0; --i) bit(block >> (i - 1));
+      if (!read) {
+        for (auto byte : pattern) {
+          for (int i = 7; i >= 0; --i) bit(byte >> i);
+        }
+      }
+      bit(stop);
+      transfer(*source, true, n);
+    };
+    const auto erased = bus.export_game_pak_save();
+    auto legacy = SaveStateCodec::encode(*source);
+    legacy[4] = 11;
+    expect(SaveStateCodec::decode_into(*restored, legacy).status == SaveStateDecodeStatus::ok &&
+               restored->state_hash() == source->state_hash(), "v11 EEPROM decodes idle");
+    send(false, true);
+    expect(bus.export_game_pak_save() == erased && bus.read16(serial) == 1,
+           "bad stop bit preserves the last save");
+    send(false);
+    expect(bus.eeprom_read_block(block) == pattern && bus.read16(serial) == 0,
+           "write commits in stream order and EEPROM reports busy");
+    const auto pending = SaveStateCodec::encode(*source);
+    expect(SaveStateCodec::decode_into(*restored, pending).status == SaveStateDecodeStatus::ok &&
+               restored->state_hash() == source->state_hash(), "snapshot preserves program latency");
+    for (auto* machine : {source.get(), restored.get()}) {
+      (void)machine->scheduler().advance_devices(MemoryBus::kEepromWriteCycles - 1);
+      expect(machine->memory().read16(serial) == 0, "busy before program completes");
+      (void)machine->scheduler().advance_devices(1);
+      expect(machine->memory().read16(serial) == 1, "ready after program completes");
+    }
+    const auto raw = bus.export_game_pak_save();
+    expect(bus.configure_game_pak_save(type) && bus.import_game_pak_save(type, raw),
+           "reopen raw EEPROM bytes");
+    if (!small) {
+      // A syntactically complete short write could also be a truncated
+      // 81-bit packet. Reject it after evidence of a wide chip.
+      for (unsigned i = 0; i < 73; ++i) {
+        expect(bus.write16(buffer + i * 2, i == 0), "stage short write");
+      }
+      transfer(*source, true, 73);
+      expect(bus.export_game_pak_save() == raw && bus.read16(serial) == 1,
+             "wide EEPROM rejects truncated write after battery reopen");
+    }
+    send(true);
+    transfer(*source, false, 68, 0x0DFFFF80);
+    expect(bus.read16(buffer) == 1, "crossing out of WS2 cannot return EEPROM payload");
+    transfer(*source, false, 68);
+    expect(bus.read16(buffer) == 1, "invalid burst cannot leave a stale read selected");
+    send(true);
+    const auto selected = SaveStateCodec::encode(*source);
+    auto damaged = selected;
+    damaged.at(damaged.size() - 5) = 0x7F;
+    const auto prior = restored->state_hash();
+    expect(SaveStateCodec::decode_into(*restored, damaged).status == SaveStateDecodeStatus::restore_rejected &&
+               restored->state_hash() == prior, "out-of-range EEPROM selection refused atomically");
+    damaged = selected;
+    damaged[4] = 11;
+    expect(SaveStateCodec::decode_into(*restored, damaged).status == SaveStateDecodeStatus::corrupt_payload &&
+               restored->state_hash() == prior, "old versions cannot contain an EEPROM extension");
+    expect(SaveStateCodec::decode_into(*restored, selected).status == SaveStateDecodeStatus::ok,
+           "restore between read request and response");
+    for (auto* machine : {source.get(), restored.get()}) {
+      transfer(*machine, false, 68);
+      for (unsigned i = 0; i < 68; ++i) {
+        const unsigned j = i - 4;
+        const auto expected = i < 4 ? 0 : (pattern[j / 8] >> (7 - j % 8)) & 1;
+        expect(machine->memory().read16(buffer + 2 * i) == expected,
+               "EEPROM response has four dummy bits followed by MSB-first bytes");
+      }
+      transfer(*machine, false, 68);
+      expect(machine->memory().read16(buffer) == 1, "read selection consumed once");
+    }
+    expect(source->state_hash() == restored->state_hash(), "matched serial replay");
+  }
+}
+
+void cartridge_clock_test() {
+  using namespace gba::core;
+  constexpr std::uint32_t data = 0x080000C4, direction = data + 2, enable = data + 4;
+  auto source = std::make_unique<CoreSession>();
+  auto restored = std::make_unique<CoreSession>();
+  auto& bus = source->memory();
+  std::vector<std::uint8_t> rom(256);
+  rom[0xC4] = 0xAB;
+  expect(bus.load_game_pak_rom(rom) && bus.write16(enable, 1) && bus.read16(data) == 0xAB,
+         "GPIO absent without clock signature");
+  for (char c : std::string_view("SIIRTC_V001")) rom.push_back(c);
+  expect(bus.load_game_pak_rom(rom) && bus.read16(data) == 0xAB,
+         "write-only GPIO initially exposes ROM bytes");
+
+  auto old = SaveStateCodec::encode(*source);
+  old.resize(old.size() - 25);  // Strip extension flags and 24-byte RTC.
+  const auto initial_hash = restored->state_hash();
+  expect(SaveStateCodec::decode_into(*restored, old).status == SaveStateDecodeStatus::corrupt_payload &&
+             restored->state_hash() == initial_hash, "v11 cannot omit its initial RTC extension");
+  old[4] = 10;
+  expect(SaveStateCodec::decode_into(*restored, old).status == SaveStateDecodeStatus::ok &&
+             restored->state_hash() == source->state_hash(),
+         "legacy clock cartridge migrates with the original hash");
+
+  auto send = [&](unsigned byte, bool msb_first) {
+    for (unsigned bit = 0; bit < 8; ++bit) {
+      const unsigned mask = 4 | (((byte >> (msb_first ? 7 - bit : bit)) & 1) << 1);
+      expect(bus.write16(data, mask) && bus.write16(data, mask | 1), "RTC clock writes");
+    }
+  };
+  auto command = [&](unsigned cmd) {
+    expect(bus.write16(enable, 1) && bus.write16(direction, 7) && bus.write16(data, 1) &&
+               bus.write16(data, 5), "RTC select");
+    send(cmd, true);
+    if (cmd & 1) expect(bus.write16(direction, 5), "RTC input");
+  };
+  auto receive = [&](MemoryBus& active) {
+    unsigned value = 0;
+    for (unsigned bit = 0; bit < 8; ++bit) {
+      expect(active.write16(data, 4) && active.write16(data, 4) && active.write16(data, 5),
+             "duplicate low write is not a new edge");
+      value |= ((active.read16(data).value() >> 1) & 1) << bit;
+    }
+    return value;
+  };
+  command(0x63);
+  expect(receive(bus) == 0x40, "24 hour clock with no power failure");
+  command(0x64);
+  for (unsigned n : {0x24, 0x02, 0x28, 3, 0x23, 0x59, 0x59}) send(n, false);
+  (void)source->scheduler().advance_devices(CartridgeRtc::kCyclesPerSecond - 1);
+  command(0x65);
+  expect(receive(bus) == 0x24 && receive(bus) == 2, "BCD date transferred LSB first");
+  auto encoded = SaveStateCodec::encode(*source);
+  expect(SaveStateCodec::decode_into(*restored, encoded).status == SaveStateDecodeStatus::ok &&
+             restored->state_hash() == source->state_hash(), "restore within a serial read");
+  for (auto version : {11U, 12U}) {
+    auto legacy = encoded;
+    legacy[4] = static_cast<std::uint8_t>(version);
+    expect(SaveStateCodec::decode_into(*restored, legacy).status == SaveStateDecodeStatus::ok &&
+               restored->state_hash() == source->state_hash(), "legacy RTC transfer replays");
+  }
+  auto broken = encoded;
+  broken.back() ^= 1;
+  const auto before = restored->state_hash();
+  expect(SaveStateCodec::decode_into(*restored, broken).status ==
+             SaveStateDecodeStatus::state_hash_mismatch && restored->state_hash() == before,
+         "corrupted clock transfer rejected atomically");
+  broken = encoded;
+  broken.at(encoded.size() - 23) = 13;
+  expect(SaveStateCodec::decode_into(*restored, broken).status ==
+             SaveStateDecodeStatus::restore_rejected && restored->state_hash() == before,
+         "invalid month rejected before clock can advance");
+  for (auto* machine : {source.get(), restored.get()}) {
+    (void)machine->scheduler().advance_devices(1);
+    for (unsigned n : {0x28, 3, 0xA3, 0x59, 0x59}) {
+      expect(receive(machine->memory()) == n, "response latched across midnight");
+    }
+  }
+  expect(source->state_hash() == restored->state_hash(), "same clock after snapshot replay");
+  command(0x65);
+  for (unsigned n : {0x24, 2, 0x29, 4, 0, 0, 0}) expect(receive(bus) == n, "leap day");
+  command(0x66);
+  for (unsigned n : {0x13, 0x37, 0x04}) send(n, false);
+  command(0x62);
+  send(0, false);
+  command(0x67);
+  expect(receive(bus) == 0x81 && receive(bus) == 0x37 && receive(bus) == 4,
+         "12-hour PM transfer");
+  command(0x66);
+  for (unsigned n : {0x0A, 0x42, 0}) send(n, false);
+  command(0x67);
+  expect(receive(bus) == 0x81 && receive(bus) == 0x37, "invalid BCD rejected atomically");
+  command(0x60);
+  command(0x63);
+  expect(receive(bus) == 0, "force reset restores control defaults");
+}
+
 void wave_integrity_test() {
   using namespace gba::core;
   auto source = std::make_unique<CoreSession>();
@@ -58,6 +269,7 @@ void wave_integrity_test() {
   // Golden hash from the v4 encoder for this nonzero two-bank wave fixture.
   for (const unsigned version : {3U, 4U}) {
     auto legacy = encoded;
+    legacy.pop_back(); // The vertical window latch was added in v7.
     legacy.resize(legacy.size() - 4); // Pending-work count was added in v6.
     legacy[4] = version;
     constexpr std::uint64_t legacy_hash = 839431053314699171ULL;
@@ -71,17 +283,218 @@ void wave_integrity_test() {
   }
   auto version5 = encoded;
   version5[4] = 5;
-  version5.resize(version5.size() - 4);
+  version5.resize(version5.size() - 5);
   expect(SaveStateCodec::decode_into(*target, version5).status ==
              SaveStateDecodeStatus::ok,
          "v5 full-word hash snapshot remains readable");
   expect(target->state_hash() == source->state_hash(),
          "v5 state migrates without pending work");
+  auto version6 = encoded;
+  version6[4] = 6;
+  version6.pop_back();
+  expect(SaveStateCodec::decode_into(*target, version6).status ==
+             SaveStateDecodeStatus::ok,
+         "v6 snapshot remains readable");
+  expect(target->state_hash() == source->state_hash(), "v6 state without windows is unchanged");
+}
+
+void window_latch_test() {
+  using namespace gba::core;
+  auto source = std::make_unique<CoreSession>();
+  auto target = std::make_unique<CoreSession>();
+  expect(source->ppu().write_lcd_control(0x04000046, 0x50E4), "set a window with unreachable bottom");
+  source->ppu().tick(PpuTiming::kCyclesPerFrame, source->interrupts());
+  expect(source->ppu().scanline_render_control().vertical_window_mask == 2,
+         "the still-active window carries into the next frame");
+  const auto blob = SaveStateCodec::encode(*source);
+  expect(SaveStateCodec::decode_into(*target, blob).status == SaveStateDecodeStatus::ok,
+         "active windows survive a new snapshot");
+  expect(target->state_hash() == source->state_hash(), "restored window latch is in machine hash");
+  expect(target->ppu().scanline_render_control().vertical_window_mask == 2,
+         "restore retains the active window before reaching its start again");
+  auto damaged = blob;
+  damaged.back() ^= 1;
+  expect(SaveStateCodec::decode_into(*target, damaged).status == SaveStateDecodeStatus::state_hash_mismatch,
+         "window latch corruption is detected before changing the target");
+  damaged.back() = 4;
+  expect(SaveStateCodec::decode_into(*target, damaged).status == SaveStateDecodeStatus::restore_rejected,
+         "reject reserved latch bits before changing the target");
+  expect(target->state_hash() == source->state_hash(), "a bad latch leaves the target untouched");
+
+  auto old_ppu = source->ppu().save_state();
+  old_ppu.vertical_window_mask = 0;
+  expect(source->ppu().load_state(old_ppu), "clear the derived latch for a v6 fixture");
+  auto legacy = SaveStateCodec::encode(*source);
+  legacy[4] = 6;
+  legacy.pop_back();
+  expect(SaveStateCodec::decode_into(*target, legacy).status == SaveStateDecodeStatus::ok,
+         "v6 verifies the historical hash before restoring the derived latch");
+  expect(target->ppu().scanline_render_control().vertical_window_mask == 2,
+         "v6 derives a window that stayed open across frame wrap");
+}
+void late_text_enable_test() {
+  using namespace gba::core;
+  auto source = std::make_unique<CoreSession>();
+  auto restored = std::make_unique<CoreSession>();
+  auto& bus = source->memory();
+  auto& ppu = source->ppu();
+  constexpr auto line = PpuTiming::kCyclesPerLine;
+  constexpr auto blank = PpuTiming::kHblankFlagCycles;
+  constexpr auto display = 0x04000000U;
+  // Distinguish the final fetched tile from the first and last visible
+  // tiles. The right-edge prefetch uses bank 1 and a horizontal flip.
+  expect(ppu.write_lcd_control(display, 0x100) &&
+             ppu.write_lcd_control(display + 8, 0x100) &&
+             bus.write16(0x06000800 + 30 * 2, 0x1401) &&
+             bus.write32(0x06000020 + 2 * 4, 0x11112222) &&
+             bus.write32(0x06000000 + 4 * 4, 0x33333333) &&
+             bus.write16(0x05000006, 3) && bus.write16(0x05000022, 1) &&
+             bus.write16(0x05000024, 2), "seed distinct text rows");
+  (void)source->scheduler().advance_devices(2 * line + blank);
+  expect(ppu.write_lcd_control(display, 0), "gate text during HBlank");
+  // The retained data survives a VRAM overwrite, but palette changes are live.
+  expect(bus.write32(0x06000020 + 2 * 4, 0) && bus.write16(0x05000022, 7),
+         "overwrite tile and recolor its indices");
+  (void)source->scheduler().advance_devices(2 * line - blank + 47);
+  expect(ppu.write_lcd_control(display, 0x100), "late enable misses map slot");
+  const auto pending = SaveStateCodec::encode(*source);
+  expect(SaveStateCodec::decode_into(*restored, pending).status == SaveStateDecodeStatus::ok &&
+             source->state_hash() == restored->state_hash(), "restore pending fetch and gate");
+  const auto before = restored->state_hash();
+  for (int trial = 0; trial < 4; ++trial) {
+    auto bad = pending;
+    if (trial == 0) bad[4] = 12;
+    if (trial == 1) bad.pop_back();
+    if (trial == 2) bad.at(bad.size() - 40) = 48;  // future enable
+    if (trial == 3) bad.back() ^= 1;
+    expect(SaveStateCodec::decode_into(*restored, bad).status != SaveStateDecodeStatus::ok &&
+               restored->state_hash() == before, "invalid fetch history rejected atomically");
+  }
+  for (auto* machine : {source.get(), restored.get()}) {
+    (void)machine->scheduler().advance_devices(PpuTiming::kVisibleCycles - 47);
+    PpuRenderer renderer;
+    auto control = machine->ppu().scanline_render_control();
+    const auto render = [&] {
+      (void)renderer.render_scanline(machine->memory(), control, 4);
+      return renderer.framebuffer().data() + 4 * PpuRenderer::kScreenWidth;
+    };
+    const auto* row = render();
+    expect(row[0] == 0 && row[1] == 0 && row[2] == 7 && row[3] == 7 &&
+               row[4] == 2 && row[7] == 2 && row[8] == 3,
+           "gate hides two dots, retained tile ends at next map fetch");
+    control.text.enabled_at[0] = 31;
+    expect(render()[0] == 3, "enable before first map slot fetches current tile");
+    control.text.enabled_at[0] = 37;
+    control.bg_scroll_x[0] = 3;
+    row = render();
+    expect(row[0] == 7 && row[1] == 2 && row[4] == 2 && row[5] == 3,
+           "fine scroll changes both tile column and next map slot");
+    (void)machine->scheduler().advance_devices(line - PpuTiming::kVisibleCycles);
+    expect(machine->ppu().scanline_render_control().text.enabled_at[0] == 0,
+           "enable delay expires on the next line");
+  }
+  expect(source->state_hash() == restored->state_hash(), "late text replay is deterministic");
+}
+
+void display_history_snapshot_test() {
+  using namespace gba::core;
+  auto source = std::make_unique<CoreSession>();
+  auto target = std::make_unique<CoreSession>();
+  auto& ppu = source->ppu();
+  auto& irq = source->interrupts();
+  expect(ppu.write_lcd_control(0x04000000, 0x0403), "arm bitmap BG2");
+  expect(ppu.write_lcd_control(0x04000022, 0xFF00), "set negative affine row step");
+  // Match the measured layer-enable boundary exercised in ppu_timing_test.
+  constexpr unsigned sample_cycle = 36;
+  ppu.tick(2 * PpuTiming::kCyclesPerLine + sample_cycle - 1, irq);
+  expect((ppu.scanline_render_control().dispcnt & 0x0400) == 0, "enable awaits third sample");
+  const auto pending = SaveStateCodec::encode(*source);
+  expect(SaveStateCodec::decode_into(*target, pending).status == SaveStateDecodeStatus::ok &&
+             target->state_hash() == source->state_hash(), "restore one cycle before sampling");
+  for (auto* machine : {source.get(), target.get()}) {
+    machine->ppu().tick(1, machine->interrupts());
+    expect((machine->ppu().scanline_render_control().dispcnt & 0x0400) != 0,
+           "enable matures at the sample");
+  }
+  expect(target->state_hash() == source->state_hash(), "third sample survives restore");
+  expect(ppu.write_lcd_control(0x04000028, 0x1200), "write current line reference");
+  expect(ppu.scanline_render_control().bg_reference_x[2] == 0x1200, "reload current scanline");
+  ppu.tick(PpuTiming::kHblankFlagCycles - sample_cycle, irq);
+  expect(ppu.scanline_render_control().bg_reference_x[2] == 0x1100, "subtract one row step");
+  expect(ppu.write_lcd_control(0x04000028, 0x0500), "rewrite during HBlank");
+  expect(source->memory().write16(0x07000000, 17), "write sprite attribute before evaluation");
+  ppu.latch_oam(source->memory().oam());
+  expect(source->memory().write16(0x07000000, 35), "overwrite live OAM after evaluation");
+  const auto bytes = SaveStateCodec::encode(*source);
+  expect(SaveStateCodec::decode_into(*target, bytes).status == SaveStateDecodeStatus::ok &&
+             target->state_hash() == source->state_hash(), "codec restores display pipeline");
+  expect(target->ppu().evaluated_oam() && (*target->ppu().evaluated_oam())[0] == 17 &&
+             target->memory().oam()[0] == 35, "evaluated and live OAM stay distinct");
+  for (auto* machine : {source.get(), target.get()}) {
+    machine->ppu().tick(PpuTiming::kCyclesPerLine - PpuTiming::kHblankFlagCycles,
+                        machine->interrupts());
+    expect(machine->ppu().scanline_render_control().bg_reference_x[2] == 0x0500,
+           "HBlank rewrite sets next line directly");
+    expect(machine->ppu().write_lcd_control(0x04000000, 3), "clear BG2");
+    expect((machine->ppu().scanline_render_control().dispcnt & 0x0400) == 0,
+           "disable gates current line immediately");
+  }
+  expect(target->state_hash() == source->state_hash(), "subsequent display state replays");
+  auto corrupt = bytes;
+  corrupt[corrupt.size() - 18] ^= 0x80;  // Last byte of evaluated OAM.
+  const auto before = target->state_hash();
+  expect(SaveStateCodec::decode_into(*target, corrupt).status == SaveStateDecodeStatus::state_hash_mismatch &&
+             target->state_hash() == before, "damaged evaluated OAM cannot mutate running session");
+}
+
+void interrupt_wait_snapshot_test() {
+  using namespace gba::core;
+  auto source = std::make_unique<CoreSession>();
+  auto restored = std::make_unique<CoreSession>();
+  source->configure_for_game_boot();
+  constexpr auto code = 0x03001000U;
+  expect(source->memory().write32(code, 0xEF040000), "seed ARM IntrWait");
+  expect(source->cpu().set_cpsr(0x9F), "start with IRQs masked");
+  source->cpu().set_register(15, code);
+  source->cpu().set_register(1, 0x80);
+  expect(source->step().instruction == 0xEF040000, "enter real fetched wait");
+  const auto payload = SaveStateCodec::encode(*source);
+  expect(SaveStateCodec::decode_into(*restored, payload).status == SaveStateDecodeStatus::ok,
+         "restore pending BIOS wait");
+  auto work = restored->scheduler().save_state().hle_work_frames;
+  expect(work.size() == 1 && work.back().interrupt_mask == 0x80 && work.back().restore_irq_disable,
+         "restore the wait mask and interrupted CPSR.I");
+  for (int i = 0; i < 3; ++i) {
+    const auto step = source->step();
+    expect(step.step && !step.instruction && !step.fetch_failed,
+           "disabled IRQ source yields a host frame without fetching from the caller");
+    expect(restored->step().step.has_value() && restored->state_hash() == source->state_hash(),
+           "an indefinitely waiting snapshot remains deterministic");
+  }
+  // A v7 encoder wrote only the count, remaining cycles and owner depth.
+  auto scheduler = source->scheduler().save_state();
+  scheduler.hle_work_frames = {{37, 0}};
+  source->scheduler().load_state(scheduler);
+  auto legacy_display = source->ppu().save_state();
+  legacy_display.evaluated_oam.reset();  // v7 had no OAM evaluation history.
+  expect(source->ppu().load_state(legacy_display), "reconstruct historical PPU fields");
+  auto v7 = SaveStateCodec::encode(*source);
+  v7[4] = 7;
+  v7.erase(v7.end() - 2);
+  expect(SaveStateCodec::decode_into(*restored, v7).status == SaveStateDecodeStatus::ok &&
+             restored->state_hash() == source->state_hash(),
+         "v7 active decompression resumes with no interrupt wait");
 }
 }  // namespace
 
 int main() {
+  eeprom_dma_round_trip();
+  cartridge_clock_test();
+  display_history_snapshot_test();
+  late_text_enable_test();
+  interrupt_wait_snapshot_test();
   wave_integrity_test();
+  window_latch_test();
   using gba::core::Arm7tdmi;
   using gba::core::CoreRunStopReason;
   using gba::core::CoreSession;

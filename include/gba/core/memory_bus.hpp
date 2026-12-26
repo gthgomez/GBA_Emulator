@@ -1,5 +1,7 @@
 #pragma once
 
+#include "gba/core/cartridge_rtc.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -151,6 +153,8 @@ class MemoryBus {
   static constexpr std::size_t kPaletteSize = 1024;
   static constexpr std::size_t kVramSize = 96 * 1024;
   static constexpr std::size_t kOamSize = 1024;
+  using Oam = std::array<std::uint8_t, kOamSize>;
+  [[nodiscard]] const Oam& oam() const { return oam_; }
   static constexpr std::size_t kGamePakRomWindowSize = 32 * 1024 * 1024;
   static constexpr std::size_t kGamePakSaveWindowSize = 64 * 1024;
   static constexpr std::size_t kSram32kSize = 32 * 1024;
@@ -158,6 +162,13 @@ class MemoryBus {
   static constexpr std::size_t kFlash128kSize = 128 * 1024;
   static constexpr std::size_t kEeprom512Size = 512;
   static constexpr std::size_t kEeprom8kSize = 8 * 1024;
+  static constexpr std::uint32_t kEepromWriteCycles = 108368;
+  struct EepromState {
+    std::optional<std::uint16_t> read_block;
+    std::uint32_t busy_cycles = 0;
+    bool wide_address = false;
+    [[nodiscard]] bool active() const { return read_block.has_value() || busy_cycles != 0 || wide_address; }
+  };
 
   // Complete serializable snapshot of all mutable MemoryBus state, following
   // the Timers::State save/load pattern. io_callbacks_ is wiring, not
@@ -178,51 +189,57 @@ class MemoryBus {
     bool open_bus_latch_valid = false;
     std::array<std::uint8_t, 256> mgba_debug_string{};
     std::string debug_output;
+    std::optional<CartridgeRtc> rtc;
+    EepromState eeprom{};
   };
 
   MemoryBus();
 
   [[nodiscard]] static AddressInfo describe(std::uint32_t address);
-  // The same stateless classification, visible to the compiler in hot CPU,
-  // timing and bus paths. describe() remains an out-of-line compatibility
-  // entry point; both use this one mapping implementation.
+  // Timing and decoding often need just the region, without translating
+  // offsets or computing mirroring and access policy.
+  [[nodiscard]] static constexpr Region region(std::uint32_t address) {
+    constexpr Region banks[] = {
+        Region::bios, Region::bios, Region::ewram, Region::iwram,
+        Region::io, Region::palette, Region::vram, Region::oam,
+        Region::game_pak_rom, Region::game_pak_rom, Region::game_pak_rom, Region::game_pak_rom,
+        Region::game_pak_rom, Region::game_pak_rom, Region::game_pak_save, Region::game_pak_save};
+    const auto bank = address >> 24U;
+    if (bank >= 16 || (bank == 4 && (address & 0x00FFFFFFU) > 0x3FEU)) {
+      return Region::unknown;
+    }
+    return banks[bank];
+  }
+
   [[nodiscard]] static constexpr AddressInfo classify(std::uint32_t address) {
     const std::uint32_t offset = address & 0x00FFFFFFU;
-    switch (address >> 24U) {
-      case 0:
-      case 1:
+    switch (region(address)) {
+      case Region::bios:
         return {Region::bios, address, false, address > 0x00003FFFU};
-      case 2:
+      case Region::ewram:
         return {Region::ewram, offset & static_cast<std::uint32_t>(kEwramSize - 1U),
                 true, offset >= kEwramSize};
-      case 3:
+      case Region::iwram:
         return {Region::iwram, offset & static_cast<std::uint32_t>(kIwramSize - 1U),
                 true, offset >= kIwramSize};
-      case 4:
-        return offset <= 0x3FEU ? AddressInfo{Region::io, offset, false, false}
-                                : AddressInfo{Region::unknown, 0, false, false};
-      case 5:
+      case Region::io:
+        return {Region::io, offset, false, false};
+      case Region::palette:
         return {Region::palette, offset & static_cast<std::uint32_t>(kPaletteSize - 1U),
                 true, offset >= kPaletteSize};
-      case 6: {
+      case Region::vram: {
         const std::uint32_t bank = offset & 0x1FFFFU;
         return {Region::vram, bank >= kVramSize ? bank - 0x8000U : bank,
                 true, offset >= kVramSize};
       }
-      case 7:
+      case Region::oam:
         return {Region::oam, offset & static_cast<std::uint32_t>(kOamSize - 1U),
                 true, offset >= kOamSize};
-      case 8:
-      case 9:
-      case 10:
-      case 11:
-      case 12:
-      case 13:
+      case Region::game_pak_rom:
         return {Region::game_pak_rom,
                 address & static_cast<std::uint32_t>(kGamePakRomWindowSize - 1U),
                 false, address >= 0x0A000000U};
-      case 14:
-      case 15:
+      case Region::game_pak_save:
         return {Region::game_pak_save,
                 offset & static_cast<std::uint32_t>(kGamePakSaveWindowSize - 1U),
                 false, address >= 0x0F000000U || offset >= kGamePakSaveWindowSize};
@@ -238,7 +255,8 @@ class MemoryBus {
                                                  const WaitStateControl& waitcnt);
   [[nodiscard]] std::optional<std::uint8_t> read8(std::uint32_t address) const;
   [[nodiscard]] std::optional<std::uint16_t> read16(std::uint32_t address) const;
-  // Renderer hot path; retain read16 behavior for unaligned and other regions.
+  // Renderer hot path for physical VRAM and palette. CPU bus access also applies
+  // the mode-dependent VRAM mirror, which graphics fetches do not use.
   [[nodiscard]] std::optional<std::uint16_t> read_video16(std::uint32_t address) const {
     if ((address & 1U) == 0) {
       const AddressInfo info = classify(address);
@@ -260,7 +278,17 @@ class MemoryBus {
   void set_io_callbacks(MemoryBusIoCallbacks callbacks);
   void clear_io_callbacks();
   [[nodiscard]] bool load_game_pak_rom(const std::vector<std::uint8_t>& data);
+  [[nodiscard]] bool load_game_pak_rom_at(const std::vector<std::uint8_t>& data,
+                                          const CartridgeRtc::Calendar& initial_clock);
   void clear_game_pak_rom();
+  [[nodiscard]] bool has_cartridge_clock() const { return rtc_.has_value(); }
+  [[nodiscard]] bool programming_eeprom() const { return eeprom_.busy_cycles != 0; }
+  void advance_cartridge_clock(std::uint32_t cycles, bool transmitting_write = false) {
+    if (rtc_) rtc_->advance(cycles);
+    if (eeprom_.busy_cycles && !transmitting_write) {
+      eeprom_.busy_cycles = cycles >= eeprom_.busy_cycles ? 0 : eeprom_.busy_cycles - cycles;
+    }
+  }
   [[nodiscard]] bool has_game_pak_rom() const;
   [[nodiscard]] std::size_t game_pak_rom_size() const;
   [[nodiscard]] std::vector<std::uint8_t> export_game_pak_rom() const;
@@ -276,6 +304,10 @@ class MemoryBus {
   [[nodiscard]] std::size_t game_pak_save_size() const;
   [[nodiscard]] FlashProtocolStatus flash_protocol_status() const;
   [[nodiscard]] std::uint16_t eeprom_block_count() const;
+  [[nodiscard]] bool eeprom_address(std::uint32_t address) const;
+  using EepromCommand = std::array<std::uint8_t, 81>;
+  void eeprom_command(const EepromCommand& bits, unsigned count);
+  [[nodiscard]] std::optional<std::array<std::uint8_t, 8>> take_eeprom_response();
   [[nodiscard]] bool eeprom_write_block(std::uint16_t block_index,
                                         const std::array<std::uint8_t, 8>& data);
   [[nodiscard]] std::optional<std::array<std::uint8_t, 8>> eeprom_read_block(
@@ -284,9 +316,11 @@ class MemoryBus {
                                           const std::vector<std::uint8_t>& data);
   [[nodiscard]] std::vector<std::uint8_t> export_game_pak_save() const;
   [[nodiscard]] std::string debug_output() const;
+  [[nodiscard]] const std::string& debug_output_view() const { return debug_output_; }
   void clear_debug_output();
   [[nodiscard]] std::uint64_t state_hash() const;
   [[nodiscard]] State save_state() const;
+  void save_state_into(State& state) const;
   [[nodiscard]] bool load_state(const State& state);
   [[nodiscard]] bool write8(std::uint32_t address, std::uint8_t value);
   [[nodiscard]] bool write16(std::uint32_t address, std::uint16_t value);
@@ -319,10 +353,14 @@ class MemoryBus {
   FlashCommandState flash_command_state_;
   bool flash_id_mode_;
   std::uint8_t flash_bank_;
+  std::optional<CartridgeRtc> rtc_;
+  EepromState eeprom_{};
   std::uint32_t open_bus_latch_;
   bool open_bus_latch_valid_;
   MemoryBusIoCallbacks io_callbacks_;
 
+  [[nodiscard]] bool bitmap_video_mode() const;
+  [[nodiscard]] bool disabled_vram_mirror(std::uint32_t address) const;
   [[nodiscard]] static std::size_t save_size_for_type(GamePakSaveType type);
   [[nodiscard]] bool game_pak_save_supports_memory_aperture() const;
   [[nodiscard]] bool is_flash_save() const;

@@ -35,6 +35,11 @@ constexpr std::string_view kNoCashGbaDebugId = "no$gba ";
 constexpr std::uint32_t kNoCashGbaDebugOut = 0x04FFFA10;
 constexpr std::uint32_t kNoCashGbaDebugChar = 0x04FFFA1C;
 constexpr std::uint32_t kBankOffsetMask = 0x00FFFFFF;
+constexpr std::uint32_t kDisplayControlAddress = 0x04000000;
+constexpr std::uint32_t kVramBankMask = 0x1FFFF;
+constexpr std::uint32_t kTileObjectStart = 0x10000;
+constexpr std::uint32_t kBitmapObjectStart = 0x14000;
+constexpr std::uint32_t kBitmapObjectMirror = 0x1C000;
 constexpr std::uint8_t kGamePakRomBusWidthBits = 16;
 constexpr std::uint8_t kGamePakSaveBusWidthBits = 8;
 constexpr std::uint8_t kGamePakEepromBusWidthBits = 1;
@@ -275,6 +280,16 @@ MemoryAccessTiming MemoryBus::timing(std::uint32_t address, AccessWidth width,
   return timing(address, width);
 }
 
+bool MemoryBus::bitmap_video_mode() const {
+  return io_callbacks_.read16 != nullptr &&
+         (io_callbacks_.read16(io_callbacks_.context, kDisplayControlAddress).value_or(0) & 7U) >= 3U;
+}
+
+bool MemoryBus::disabled_vram_mirror(std::uint32_t address) const {
+  const std::uint32_t bank = address & kVramBankMask;
+  return bank >= kVramSize && bank < kBitmapObjectMirror && bitmap_video_mode();
+}
+
 std::optional<std::uint8_t> MemoryBus::read8(std::uint32_t address) const {
   if (address >= kNoCashGbaDebugIdStart &&
       address < kNoCashGbaDebugIdStart + kNoCashGbaDebugId.size()) {
@@ -294,7 +309,7 @@ std::optional<std::uint8_t> MemoryBus::read8(std::uint32_t address) const {
     case Region::palette:
       return palette_[info.offset];
     case Region::vram:
-      return vram_[info.offset];
+      return disabled_vram_mirror(address) ? 0 : vram_[info.offset];
     case Region::oam:
       return oam_[info.offset];
     case Region::bios:
@@ -306,6 +321,10 @@ std::optional<std::uint8_t> MemoryBus::read8(std::uint32_t address) const {
       }
       return 0;
     case Region::game_pak_rom:
+      if (rtc_ && rtc_->readable && info.offset >= 0xC4 && info.offset <= 0xC9) {
+        const auto half = read16(address & ~1U);
+        return static_cast<std::uint8_t>(half.value_or(0) >> ((address & 1U) * 8));
+      }
       if (rom_bytes().empty()) {
         return std::nullopt;
       }
@@ -363,6 +382,9 @@ std::optional<std::uint16_t> MemoryBus::read16(std::uint32_t address) const {
       return static_cast<std::uint16_t>(ewram_[info.offset]) |
              static_cast<std::uint16_t>(ewram_[info.offset + 1] << 8);
     case Region::vram:
+      if (disabled_vram_mirror(address)) {
+        return 0;
+      }
       return static_cast<std::uint16_t>(vram_[info.offset]) |
              static_cast<std::uint16_t>(vram_[info.offset + 1] << 8);
     case Region::palette:
@@ -374,6 +396,12 @@ std::optional<std::uint16_t> MemoryBus::read16(std::uint32_t address) const {
     case Region::game_pak_rom: {
       if (rom_bytes().empty()) {
         return std::nullopt;
+      }
+      if (eeprom_address(address)) return eeprom_.busy_cycles ? 0 : 1;
+      if (rtc_ && rtc_->readable) {
+        if (info.offset == 0xC4) return rtc_->pins;
+        if (info.offset == 0xC6) return rtc_->direction;
+        if (info.offset == 0xC8) return rtc_->readable;
       }
       if (info.offset + 1 >= rom_bytes().size()) {
         break;
@@ -437,6 +465,9 @@ std::optional<std::uint32_t> MemoryBus::read32(std::uint32_t address) const {
       return rotate_right(aligned_value, static_cast<std::uint8_t>((address & 0x3U) * 8U));
     }
     case Region::vram: {
+      if (disabled_vram_mirror(aligned_address)) {
+        return 0;
+      }
       const std::uint32_t aligned_value =
           static_cast<std::uint32_t>(vram_[info.offset]) |
           (static_cast<std::uint32_t>(vram_[info.offset + 1]) << 8) |
@@ -463,6 +494,9 @@ std::optional<std::uint32_t> MemoryBus::read32(std::uint32_t address) const {
     case Region::game_pak_rom: {
       if (rom_bytes().empty()) {
         return std::nullopt;
+      }
+      if (rtc_ && rtc_->readable && (info.offset == 0xC4 || info.offset == 0xC8)) {
+        break;  // Read each byte through the GPIO overlay below.
       }
       if (info.offset + 3 >= rom_bytes().size()) {
         break;
@@ -503,16 +537,29 @@ void MemoryBus::clear_io_callbacks() {
 }
 
 bool MemoryBus::load_game_pak_rom(const std::vector<std::uint8_t>& data) {
-  if (data.empty() || data.size() > kGamePakRomWindowSize) {
+  return load_game_pak_rom_at(data, CartridgeRtc{}.calendar);
+}
+
+bool MemoryBus::load_game_pak_rom_at(const std::vector<std::uint8_t>& data,
+                                     const CartridgeRtc::Calendar& initial_clock) {
+  if (data.empty() || data.size() > kGamePakRomWindowSize ||
+      !CartridgeRtc::valid_date(initial_clock)) {
     return false;
   }
 
   game_pak_rom_ = std::make_shared<const std::vector<std::uint8_t>>(data);
+  eeprom_ = {};
+  rtc_.reset();
+  if (contains_ascii_marker(data, "SIIRTC_V")) {
+    rtc_.emplace().calendar = initial_clock;
+  }
   return true;
 }
 
 void MemoryBus::clear_game_pak_rom() {
   game_pak_rom_.reset();
+  eeprom_ = {};
+  rtc_.reset();
 }
 
 bool MemoryBus::has_game_pak_rom() const {
@@ -604,6 +651,7 @@ bool MemoryBus::configure_game_pak_save(GamePakSaveType type) {
     return type == GamePakSaveType::none;
   }
 
+  eeprom_ = {};
   game_pak_save_type_ = type;
   game_pak_save_.assign(size, 0xFF);
   flash_bank_ = 0;
@@ -612,6 +660,7 @@ bool MemoryBus::configure_game_pak_save(GamePakSaveType type) {
 }
 
 void MemoryBus::clear_game_pak_save() {
+  eeprom_ = {};
   game_pak_save_.clear();
   game_pak_save_type_ = GamePakSaveType::none;
   flash_bank_ = 0;
@@ -632,6 +681,50 @@ std::size_t MemoryBus::game_pak_save_size() const {
 
 FlashProtocolStatus MemoryBus::flash_protocol_status() const {
   return {flash_id_mode_, flash_bank_, flash_command_state_};
+}
+
+bool MemoryBus::eeprom_address(std::uint32_t address) const {
+  // GBATEK, GBA Cart Backup EEPROM: only the last 256 bytes of WS2
+  // select the serial device on a cartridge larger than 16 MiB.
+  return (address >> 24) == 0x0D && has_game_pak_rom() && eeprom_block_count() != 0 &&
+         (rom_bytes().size() <= 0x01000000 || address >= 0x0DFFFF00);
+}
+
+void MemoryBus::eeprom_command(const EepromCommand& bits, unsigned count) {
+  if (eeprom_.busy_cycles != 0) return;
+  eeprom_.read_block.reset();
+  if (count != 9 && count != 17 && count != 73 && count != 81) return;
+  if (bits[0] != 1 || bits[count - 1] != 0) return;
+  const bool read = bits[1] == 1;
+  if (read != (count < 73)) return;
+  const unsigned address_bits = count - (read ? 3 : 67);
+  if (address_bits == 14 && game_pak_save_type_ != GamePakSaveType::eeprom8k) return;
+  // The marker alone does not distinguish chip capacities. Once a valid
+  // wide request has been seen, never interpret a truncated wide write
+  // as a new 6-bit transaction on the same backing.
+  if (address_bits == 6 && eeprom_.wide_address) return;
+  if (address_bits == 14) eeprom_.wide_address = true;
+  std::uint16_t block = 0;
+  for (unsigned i = 0; i < address_bits; ++i) block = (block << 1) | bits[2 + i];
+  // The upper four address lines on 64-Kbit EEPROMs are ignored.
+  block &= 0x03FF;
+  if (block >= eeprom_block_count()) return;
+  if (read) {
+    eeprom_.read_block = block;
+    return;
+  }
+  std::array<std::uint8_t, 8> data{};
+  for (unsigned i = 0; i < 64; ++i) {
+    data[i / 8] |= bits[2 + address_bits + i] << (7 - i % 8);
+  }
+  if (eeprom_write_block(block, data)) eeprom_.busy_cycles = kEepromWriteCycles;
+}
+
+std::optional<std::array<std::uint8_t, 8>> MemoryBus::take_eeprom_response() {
+  if (!eeprom_.read_block) return std::nullopt;
+  const auto data = eeprom_read_block(*eeprom_.read_block);
+  eeprom_.read_block.reset();
+  return data;
 }
 
 std::uint16_t MemoryBus::eeprom_block_count() const {
@@ -672,8 +765,13 @@ bool MemoryBus::import_game_pak_save(GamePakSaveType type,
     return false;
   }
 
+  eeprom_ = {};
   game_pak_save_type_ = type;
   game_pak_save_ = data;
+  if (type == GamePakSaveType::eeprom8k) {
+    eeprom_.wide_address = std::any_of(data.begin() + kEeprom512Size, data.end(),
+                                       [](std::uint8_t b) { return b != 0xFF; });
+  }
   flash_bank_ = 0;
   reset_flash_protocol();
   return true;
@@ -725,11 +823,38 @@ std::uint64_t MemoryBus::state_hash() const {
   hasher.add_bytes(game_pak_save_);
   hasher.add_bytes(mgba_debug_string_);
   hasher.add_bytes(debug_output_);
+  if (eeprom_.active()) {
+    hasher.add_u16(eeprom_.read_block.value_or(0xFFFF));
+    hasher.add_u32(eeprom_.busy_cycles);
+    hasher.add_bool(eeprom_.wide_address);
+  }
+  if (rtc_) {
+    // Preserve legacy hashes when migrating a ROM that had no RTC snapshot.
+    const CartridgeRtc initial{};
+    const auto& r = *rtc_;
+    if (r.calendar != initial.calendar || r.fraction || r.control != initial.control ||
+        r.readable || r.direction || r.pins || r.command || r.bits || r.transfer != initial.transfer) {
+      hasher.add_bytes(r.calendar);
+      hasher.add_u32(r.fraction);
+      hasher.add_u8(r.control);
+      hasher.add_u8(r.readable);
+      hasher.add_u8(r.direction);
+      hasher.add_u8(r.pins);
+      hasher.add_u8(r.command);
+      hasher.add_u8(r.bits);
+      hasher.add_bytes(r.transfer);
+    }
+  }
   return hasher.value();
 }
 
 MemoryBus::State MemoryBus::save_state() const {
   State state;
+  save_state_into(state);
+  return state;
+}
+
+void MemoryBus::save_state_into(State& state) const {
   state.ewram = ewram_;
   state.iwram = iwram_;
   state.palette = palette_;
@@ -745,7 +870,8 @@ MemoryBus::State MemoryBus::save_state() const {
   state.open_bus_latch_valid = open_bus_latch_valid_;
   state.mgba_debug_string = mgba_debug_string_;
   state.debug_output = debug_output_;
-  return state;
+  state.rtc = rtc_;
+  state.eeprom = eeprom_;
 }
 
 bool MemoryBus::load_state(const State& state) {
@@ -773,6 +899,20 @@ bool MemoryBus::load_state(const State& state) {
       state.game_pak_rom.size() > kGamePakRomWindowSize) {
     return false;
   }
+
+  const bool has_rtc = contains_ascii_marker(state.game_pak_rom, "SIIRTC_V");
+  if (state.rtc && (!has_rtc || !state.rtc->valid())) return false;
+  if (state.eeprom.active()) {
+    if (state.game_pak_save_type != GamePakSaveType::eeprom512 &&
+        state.game_pak_save_type != GamePakSaveType::eeprom8k) return false;
+    if ((state.eeprom.wide_address && state.game_pak_save_type != GamePakSaveType::eeprom8k) ||
+        state.eeprom.busy_cycles > kEepromWriteCycles ||
+        (state.eeprom.read_block && (state.eeprom.busy_cycles ||
+         *state.eeprom.read_block >= expected_save_size / 8))) return false;
+  }
+  eeprom_ = state.eeprom;
+  rtc_ = state.rtc;
+  if (has_rtc && !rtc_) rtc_.emplace();  // v3-v10 snapshot.
 
   ewram_ = state.ewram;
   iwram_ = state.iwram;
@@ -847,13 +987,15 @@ bool MemoryBus::write8(std::uint32_t address, std::uint8_t value) {
       palette_.at(info.offset & ~1U) = value;
       palette_.at((info.offset & ~1U) + 1U) = value;
       return true;
-    case Region::vram:
-      if (info.offset >= 0x10000U) {
+    case Region::vram: {
+      const std::uint32_t bank = address & kVramBankMask;
+      if (bank >= kTileObjectStart && (bank >= kBitmapObjectStart || !bitmap_video_mode())) {
         return true;
       }
       vram_.at(info.offset & ~1U) = value;
       vram_.at((info.offset & ~1U) + 1U) = value;
       return true;
+    }
     case Region::oam:
       return true;
     case Region::bios:
@@ -869,6 +1011,13 @@ bool MemoryBus::write8(std::uint32_t address, std::uint8_t value) {
 bool MemoryBus::write16(std::uint32_t address, std::uint16_t value) {
   const AddressInfo direct_info = classify(address);
   if (direct_info.region == Region::game_pak_rom) {
+    if (rtc_) {
+      switch (direct_info.offset) {
+        case 0xC4: rtc_->write_pins(value & 15); break;
+        case 0xC6: rtc_->direction = value & 15; break;
+        case 0xC8: rtc_->readable = value & 1; break;
+      }
+    }
     return has_game_pak_rom();
   }
   if (direct_info.region == Region::game_pak_save) {
@@ -916,6 +1065,9 @@ bool MemoryBus::write16(std::uint32_t address, std::uint16_t value) {
     return true;
   }
   if (b0.region == Region::vram && b1.region == Region::vram) {
+    if (disabled_vram_mirror(address)) {
+      return true;
+    }
     vram_.at(b0.offset) = static_cast<std::uint8_t>(value & 0xFFU);
     vram_.at(b1.offset) = static_cast<std::uint8_t>((value >> 8U) & 0xFFU);
     return true;
@@ -933,6 +1085,9 @@ bool MemoryBus::write16(std::uint32_t address, std::uint16_t value) {
 bool MemoryBus::write32(std::uint32_t address, std::uint32_t value) {
   const AddressInfo direct_info = classify(address);
   if (direct_info.region == Region::game_pak_rom) {
+    if (rtc_ && (direct_info.offset == 0xC4 || direct_info.offset == 0xC8)) {
+      return write16(address, value & 0xFFFF) && write16(address + 2, value >> 16);
+    }
     return has_game_pak_rom();
   }
   if (direct_info.region == Region::game_pak_save) {
@@ -989,6 +1144,9 @@ bool MemoryBus::write32(std::uint32_t address, std::uint32_t value) {
   }
   if (b0.region == Region::vram && b1.region == Region::vram &&
       b2.region == Region::vram && b3.region == Region::vram) {
+    if (disabled_vram_mirror(address)) {
+      return true;
+    }
     vram_.at(b0.offset) = static_cast<std::uint8_t>(value & 0xFFU);
     vram_.at(b1.offset) = static_cast<std::uint8_t>((value >> 8U) & 0xFFU);
     vram_.at(b2.offset) = static_cast<std::uint8_t>((value >> 16U) & 0xFFU);

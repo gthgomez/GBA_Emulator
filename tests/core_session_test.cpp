@@ -198,20 +198,37 @@ int main() {
       hblank_halt_before->step();
   expect(hblank_halt_before_step.step->cpu_step.status == ExecuteStatus::executed,
          "HBlank Halt-HLE before event executes");
-  // Provenance: elapsed 93 = Thumb ROM fetch latency under the standard
-  // WAITCNT setting plus BiosHleConstants::kHblankHaltReturnCycles (83, the
-  // uniform wake-return latency from commit 56fbcbe's GBA_DEBUG_HALT traces:
-  // entries at line-cycle 544/1116 both returned after 83 cycles).
-  expect(hblank_halt_before_step.step->cpu_step.elapsed_cycles == 93,
-         "HBlank Halt-HLE before raw event includes fetch and HLE return cycles");
-  // Provenance: the landing phase is anchored to the hardware-calibrated
-  // cycle-1004 HBlank flag event (commits ad7f718/81beba2, 2026-08-21);
-  // entering before the raw event wakes exactly at the flag edge.
-  expect(hblank_halt_before->ppu().line_cycle() ==
-             PpuTiming::kHblankFlagCycles + 93U,
-         "HBlank Halt-HLE entered before raw HBlank overlaps the event cycle");
+  expect(hblank_halt_before->scheduler().halted() && !hblank_halt_before_step.step->irq_serviced,
+         "Halt suspends the CPU before the enabled peripheral edge");
+  const auto wake = hblank_halt_before->step();
+  expect(wake.step && wake.step->irq_serviced && !wake.instruction &&
+             hblank_halt_before->ppu().line_cycle() == PpuTiming::kHblankFlagCycles + 1 &&
+             hblank_halt_before->cpu().register_value(Arm7tdmi::kPc) == 0x18,
+         "Halt wakes one cycle after the HBlank request and vectors without a guest fetch");
   expect(!halt_traces.empty() && halt_traces.front().find("HALT entry") == 0,
          "debug trace sink receives Halt entry diagnostics");
+
+  // A save taken at the vector must preserve the suspended Halt return.
+  expect(hblank_halt_before->memory().write32(0x03007FFC, 0x03000000) &&
+             hblank_halt_before->memory().write32(0x03000000, 0xE12FFF1E),
+         "seed a BX LR handler in IWRAM");
+  auto resumed = std::make_unique<CoreSession>();
+  resumed->load_state(hblank_halt_before->save_state());
+  resumed->interrupts().write_interrupt_flags(kHblankIrqBit);
+  const auto dispatch = resumed->step();
+  expect(dispatch.step && !dispatch.instruction &&
+             resumed->cpu().register_value(Arm7tdmi::kPc) == 0x03000000,
+         "restored wake dispatches the IRQ before resuming Halt");
+  expect(resumed->step().instruction == 0xE12FFF1EU, "execute the guest IRQ handler");
+  const auto irq_return = resumed->step();
+  expect(irq_return.step && !irq_return.instruction &&
+             resumed->cpu().register_value(Arm7tdmi::kPc) == kProgramBase + 2,
+         "IRQ returns to the suspended Thumb caller");
+  const auto epilogue = resumed->step();
+  expect(epilogue.step && !epilogue.instruction &&
+             epilogue.step->cpu_step.elapsed_cycles == 31 &&
+             resumed->cpu().register_value(Arm7tdmi::kPc) == kProgramBase + 2,
+         "IRQ register restoration and Halt return complete before guest fetch");
 
   auto hblank_halt_pending = std::make_unique<CoreSession>();
   hblank_halt_pending->bios().set_mode(BiosExecutionMode::hle);
@@ -229,19 +246,258 @@ int main() {
   hblank_halt_pending->interrupts().request(InterruptSource::hblank);
   const gba::core::CoreSchedulerFetchStepResult hblank_halt_pending_step =
       hblank_halt_pending->step();
-  // Immediate-exit path: IF is pre-set, so the wait loop returns without
-  // advancing; the measured landing phase differs from the event-crossing
-  // path above (misc-edge calibrates the wake-to-wake spacing, not this).
-  // Provenance: the +53 offset from the cycle-1004 HBlank flag anchor was
-  // re-calibrated by commit 81beba2 (2026-08-21) when the HBlank event and
-  // flag were unified at cycle 1004.
-  expect(hblank_halt_pending->ppu().line_cycle() ==
-             PpuTiming::kHblankFlagCycles + 53U,
-         "pending HBlank Halt-HLE keeps the steady return phase");
-  // Provenance: same 93-cycle fetch + uniform wake-return composition as the
-  // event-crossing fixture above.
-  expect(hblank_halt_pending_step.step->cpu_step.elapsed_cycles == 93,
-         "pending HBlank Halt-HLE includes fetch and HLE return cycles");
+  expect(hblank_halt_pending_step.step && hblank_halt_pending->scheduler().halted(),
+         "an already pending interrupt still goes through the Halt wake transition");
+  const auto pending_wake = hblank_halt_pending->step();
+  expect(pending_wake.step && pending_wake.step->irq_serviced && !pending_wake.instruction &&
+             pending_wake.step->cpu_step.elapsed_cycles == 1 &&
+             !hblank_halt_pending->scheduler().halted() &&
+             hblank_halt_pending->cpu().register_value(Arm7tdmi::kPc) == 0x18 &&
+             hblank_halt_pending->ppu().line_cycle() < PpuTiming::kHblankFlagCycles,
+         "an already pending enabled IRQ wakes and vectors before another HBlank");
+
+  auto masked_halt = std::make_unique<CoreSession>();
+  masked_halt->configure_for_game_boot();
+  masked_halt->scheduler().halt_until_interrupt();
+  const auto frozen_pc = masked_halt->cpu().register_value(Arm7tdmi::kPc);
+  auto idle = masked_halt->step();
+  expect(idle.step && !idle.instruction && masked_halt->scheduler().halted() &&
+             masked_halt->scheduler().scheduler_cycles() == PpuTiming::kCyclesPerFrame &&
+             masked_halt->cpu().register_value(Arm7tdmi::kPc) == frozen_pc,
+         "disabled sources yield a complete host frame without executing guest code");
+  masked_halt->interrupts().write_interrupt_enable(1);
+  masked_halt->interrupts().write_ime(0);
+  masked_halt->interrupts().request(InterruptSource::vblank);
+  idle = masked_halt->step();
+  expect(idle.step && !idle.step->irq_serviced && !masked_halt->scheduler().halted() &&
+             masked_halt->cpu().register_value(Arm7tdmi::kPc) == frozen_pc,
+         "IME masks exception entry independently from halt wakeup");
+
+  // A masked VBlank request separates raw wake time from guest IRQ handling.
+  constexpr std::uint32_t halt_caller = 0x03000000;
+  expect(masked_halt->memory().write32(halt_caller, 0xEF020000U),
+         "seed an ARM Halt SWI in IWRAM");
+  expect(masked_halt->memory().write32(halt_caller + 4, kAddR0R0Imm1),
+         "seed the first instruction after Halt");
+  masked_halt->cpu().set_register(Arm7tdmi::kPc, halt_caller);
+  masked_halt->interrupts().write_interrupt_flags(1);
+  expect(masked_halt->step().instruction == 0xEF020000U &&
+             masked_halt->scheduler().halted(), "BIOS Halt suspends the caller");
+  masked_halt->interrupts().request(InterruptSource::vblank);
+  const auto request_cycle = masked_halt->scheduler().scheduler_cycles();
+  const auto masked_wake = masked_halt->step();
+  expect(masked_wake.step && !masked_wake.step->irq_serviced && !masked_wake.instruction &&
+             masked_wake.step->cpu_step.elapsed_cycles == 1 &&
+             masked_halt->scheduler().scheduler_cycles() == request_cycle + 1 &&
+             masked_halt->cpu().register_value(Arm7tdmi::kPc) == halt_caller + 4,
+         "an IME-masked wake advances one device cycle before fetching the caller");
+  const auto halt_return = masked_halt->step();
+  expect(halt_return.step && !halt_return.instruction &&
+             halt_return.step->cpu_step.elapsed_cycles == 23 &&
+             masked_halt->scheduler().scheduler_cycles() == request_cycle + 24 &&
+             masked_halt->cpu().register_value(Arm7tdmi::kPc) == halt_caller + 4,
+         "masked wake charges the SWI epilogue without an IRQ register restore");
+  expect(masked_halt->step().instruction == kAddR0R0Imm1,
+         "post-Halt guest instruction executes once the BIOS has returned");
+
+  // Clock and wake edges stay separate from the BIOS return estimate.
+  for (const bool call_bios : {false, true}) {
+    for (const bool ime : {false, true}) {
+      auto serial = std::make_unique<CoreSession>();
+      serial->configure_for_game_boot();
+      serial->interrupts().write_interrupt_enable(1U << 7);
+      serial->interrupts().write_ime(ime);
+      expect(serial->memory().write32(halt_caller, 0xEF020000U) &&
+                 serial->memory().write32(halt_caller + 4, kAddR0R0Imm1),
+             "seed serial wake caller");
+      serial->cpu().set_register(Arm7tdmi::kPc, halt_caller + (call_bios ? 0U : 4U));
+      expect(serial->io().write16(0x04000128, 0x4083), "start 8-bit fast serial transfer");
+      if (call_bios) {
+        expect(serial->step().instruction == 0xEF020000U, "call Halt during serial transfer");
+      } else {
+        serial->scheduler().halt_until_interrupt();
+      }
+      const auto serial_wake = serial->step();
+      expect(serial_wake.step && serial_wake.step->irq_serviced == ime &&
+                 serial->scheduler().scheduler_cycles() == 65 &&
+                 serial->interrupts().requested(InterruptSource::serial) &&
+                 !serial->io().sio_transfer_active(),
+             "both Halt paths wake one cycle after the 64th serial clock");
+      const auto saved = serial->scheduler().save_state();
+      expect(saved.hle_work_frames.size() == (call_bios ? 1U : 0U),
+             "raw HALTCNT never acquires a suspended BIOS return");
+      if (call_bios) {
+        expect(saved.hle_work_frames.back().remaining_cycles == (ime ? 40U : 23U),
+               "only an IRQ-serviced serial wake carries the HLE IRQ latency");
+      }
+    }
+  }
+
+  {
+    auto mixed = std::make_unique<CoreSession>();
+    mixed->configure_for_game_boot();
+    mixed->interrupts().write_interrupt_enable((1U << 7) | 1U);
+    mixed->interrupts().write_ime(1);
+    expect(mixed->memory().write32(halt_caller, 0xEF020000U), "seed mixed wake caller");
+    mixed->cpu().set_register(Arm7tdmi::kPc, halt_caller);
+    expect(mixed->step().instruction == 0xEF020000U, "enter Halt before concurrent IRQs");
+    mixed->interrupts().request(InterruptSource::serial);
+    mixed->interrupts().request(InterruptSource::vblank);
+    const auto mixed_wake = mixed->step();
+    const auto saved = mixed->scheduler().save_state();
+    expect(mixed_wake.step && mixed_wake.step->irq_serviced &&
+               saved.hle_work_frames.size() == 1 &&
+               saved.hle_work_frames.back().remaining_cycles == 31U,
+           "simultaneous enabled IRQs use a single generic Halt return");
+  }
+
+  {
+    auto dma_wake = std::make_unique<CoreSession>();
+    dma_wake->configure_for_game_boot();
+    dma_wake->interrupts().write_interrupt_enable(1U << 8);  // DMA0 only.
+    dma_wake->dma().write_source(0, 0x02000000);
+    dma_wake->dma().write_destination(0, 0x03000000);
+    dma_wake->dma().write_word_count(0, 1);
+    dma_wake->dma().write_control(0, 0xE000);
+    (void)dma_wake->scheduler().advance_devices(PpuTiming::kHblankFlagCycles - 5);
+    dma_wake->scheduler().halt_until_interrupt();
+    const auto wake = dma_wake->step();
+    expect(wake.step && !dma_wake->scheduler().halted() &&
+               wake.step->devices.triggered_dma.channels_executed == 1 &&
+               dma_wake->ppu().line_cycle() ==
+                   PpuTiming::kHblankFlagCycles + wake.step->devices.triggered_dma.bus_cycles + 1,
+           "DMA completion wakes Halt as soon as the HBlank transfer releases the bus");
+  }
+  {
+    auto timer_during_dma = std::make_unique<CoreSession>();
+    timer_during_dma->configure_for_game_boot();
+    timer_during_dma->interrupts().write_interrupt_enable(
+        1U << static_cast<unsigned>(InterruptSource::timer0));
+    (void)timer_during_dma->scheduler().advance_devices(PpuTiming::kHblankFlagCycles - 5);
+    timer_during_dma->dma().write_source(0, 0x02000000);
+    timer_during_dma->dma().write_destination(0, 0x03000000);
+    timer_during_dma->dma().write_word_count(0, 64);
+    timer_during_dma->dma().write_control(0, 0xA000);  // HBlank, no DMA IRQ.
+    timer_during_dma->timers().write_reload(0, 0xFF80);
+    timer_during_dma->timers().write_control(0, 0x00C0);  // Interrupt during the transfer.
+    timer_during_dma->scheduler().halt_until_interrupt();
+    const auto start = timer_during_dma->scheduler().scheduler_cycles();
+    const auto wake = timer_during_dma->step();
+    expect(wake.step && wake.step->devices.triggered_dma.bus_cycles > 128 &&
+               timer_during_dma->scheduler().scheduler_cycles() ==
+                   start + 5 + wake.step->devices.triggered_dma.bus_cycles + 1,
+           "Halt returns the unused polling interval after an IRQ during unrelated DMA");
+  }
+  {
+    auto dma_enables_irq = std::make_unique<CoreSession>();
+    dma_enables_irq->configure_for_game_boot();
+    dma_enables_irq->interrupts().write_interrupt_enable(0);
+    dma_enables_irq->interrupts().request(InterruptSource::timer0);
+    expect(dma_enables_irq->memory().write16(0x02000000, 1U << static_cast<unsigned>(InterruptSource::timer0)),
+           "seed the IE value written by DMA");
+    dma_enables_irq->dma().write_source(0, 0x02000000);
+    dma_enables_irq->dma().write_destination(0, 0x04000200);  // IE
+    dma_enables_irq->dma().write_word_count(0, 1);
+    dma_enables_irq->dma().write_control(0, 0xA000);
+    (void)dma_enables_irq->scheduler().advance_devices(PpuTiming::kHblankFlagCycles - 5);
+    dma_enables_irq->scheduler().halt_until_interrupt();
+    const auto wake = dma_enables_irq->step();
+    expect(wake.step && wake.step->devices.triggered_dma.units_transferred == 1 &&
+               dma_enables_irq->ppu().line_cycle() ==
+                   PpuTiming::kHblankFlagCycles + wake.step->devices.triggered_dma.bus_cycles + 1,
+           "a DMA write to IE can release Halt with every interrupt initially masked");
+  }
+  auto sound_wake = std::make_unique<CoreSession>();
+  sound_wake->configure_for_game_boot();
+  sound_wake->apu().write_soundcnt_x(0x0080);
+  sound_wake->apu().write_soundcnt_h(0x0304);
+  sound_wake->apu().write_fifo(gba::core::DirectSoundChannel::a, 0x04030201);
+  sound_wake->timers().write_reload(0, 0xFFF0);
+  sound_wake->timers().write_control(0, 0x00C0);
+  sound_wake->interrupts().write_interrupt_enable(1U << static_cast<unsigned>(InterruptSource::timer0));
+  sound_wake->interrupts().write_ime(0);
+  sound_wake->scheduler().halt_until_interrupt();
+  const auto timer_wake = sound_wake->step();
+  expect(timer_wake.step && timer_wake.step->devices.apu_timer_events == 1 &&
+             timer_wake.step->devices.last_direct_sound.fifo_a.produced &&
+             timer_wake.step->devices.last_direct_sound.fifo_a.sample == 1,
+         "Halt wake reports the FIFO sample produced by the timer that woke the CPU");
+
+  // A DMA just before the LDM opcode fetch and one during its wait states
+  // drive different values on an unmapped data read. Keep the bus timing
+  // observable independently of any guest compiler or IRQ handler.
+  for (unsigned until_hblank : {2U, 6U, 20U}) {
+    auto machine = std::make_unique<CoreSession>();
+    machine->configure_for_game_boot();
+    auto& memory = machine->memory();
+    std::vector<std::uint8_t> program(256);
+    write_word(program, 0, 0xCA082000);  // movs r0,#0; ldmia r2!,{r3}
+    write_word(program, 4, 0x215A46C0);  // nop; movs r1,#0x5a
+    expect(memory.load_game_pak_rom(program), "load DMA open-bus probe");
+    expect(machine->cpu().set_cpsr(0x30), "enter Thumb for DMA open-bus probe");
+    machine->cpu().set_register(2, 0x10000000);
+    machine->cpu().set_register(Arm7tdmi::kPc, kProgramBase);
+    expect(memory.write32(0x03000100, 0x12345678), "seed HBlank DMA source");
+    machine->dma().write_source(3, 0x03000100);
+    machine->dma().write_destination(3, 0x03000200);
+    machine->dma().write_word_count(3, 1);
+    machine->dma().write_control(3, 0xA400);
+    (void)machine->scheduler().advance_devices(PpuTiming::kHblankFlagCycles - until_hblank);
+    const auto mov = machine->step();
+    expect(mov.step && mov.fetch_cycles == 4, "first ROM fetch uses default N waits");
+    const auto ldm = machine->step();
+    expect(ldm.step && ldm.fetch_sequential == (until_hblank != 2) &&
+               ldm.fetch_cycles == (until_hblank == 2 ? 4U : 2U),
+           "DMA between opcodes interrupts an unbuffered sequential fetch");
+    expect(machine->cpu().register_value(2) == 0x10000004 &&
+               machine->cpu().register_value(3) ==
+                   (until_hblank == 6 ? 0x12345678U : 0x215A215AU),
+           "only an intervening DMA drives the unmapped Thumb block load");
+    expect(memory.read32(0x03000200).value_or(0) ==
+               (until_hblank == 20 ? 0U : 0x12345678U),
+           "HBlank DMA actually copied the source in both transfer cases");
+  }
+
+  for (const auto store : {0x7048U, 0x8008U, 0x6008U}) {
+    auto machine = std::make_unique<CoreSession>();
+    machine->configure_for_game_boot();
+    expect(machine->cpu().set_cpsr(0x3F), "Thumb display store");
+    machine->cpu().set_register(Arm7tdmi::kPc, 0x03000000);
+    machine->cpu().set_register(0, store == 0x7048U ? 1U : 0x100U);
+    machine->cpu().set_register(1, 0x04000000);
+    (void)machine->scheduler().advance_devices(44);
+    const auto step = machine->scheduler().step_thumb(store);
+    expect(step.data_access && step.data_access->pre_access_cycles == 2 &&
+               machine->ppu().scanline_render_control().text.enabled_at[0] == 46,
+           "byte, halfword and word writes latch DISPCNT in the store data phase");
+  }
+
+  // IntrWait and VBlankIntrWait share one BIOS return path. Cartridge
+  // sequential waits belong after wake, even for a return to Thumb code.
+  for (const auto swi : {0xDF04U, 0xDF05U}) {
+    for (const auto address : {kProgramBase, 0x03000000U}) {
+      auto machine = std::make_unique<CoreSession>();
+      machine->configure_for_game_boot();
+      std::vector<std::uint8_t> program(256);
+      write_word(program, 0, swi);
+      expect(machine->memory().load_game_pak_rom(program) &&
+                 machine->memory().write16(0x03000000, swi),
+             "seed IntrWait return timing probe");
+      expect(machine->cpu().set_cpsr(0x3F), "enter Thumb for IntrWait return timing");
+      machine->cpu().set_register(Arm7tdmi::kPc, address);
+      machine->cpu().set_register(0, 1);
+      machine->cpu().set_register(1, 1);
+      const auto wait = machine->step();
+      const auto state = machine->scheduler().save_state();
+      const bool cartridge = address == kProgramBase;
+      expect(wait.step && state.hle_work_frames.size() == 1 &&
+                 state.hle_work_frames.front().interrupt_mask == 1 &&
+                 state.hle_work_frames.front().remaining_cycles == (cartridge ? 59U : 57U),
+             "only the ROM return reserves the two sequential wait states");
+      expect(wait.step->cpu_step.elapsed_cycles == (cartridge ? 11U : 3U),
+             "the entry profile excludes reallocated return cycles");
+    }
+  }
 
   auto div_hle = std::make_unique<CoreSession>();
   div_hle->bios().set_mode(BiosExecutionMode::hle);

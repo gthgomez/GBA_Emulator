@@ -37,7 +37,6 @@ constexpr std::uint16_t kSioFastClockBit = 0x0002U;
 constexpr std::uint16_t kSioIrqEnableBit = 0x4000U;
 constexpr std::uint32_t kSioSlowClockCyclesPerBit = 64U;
 constexpr std::uint32_t kSioFastClockCyclesPerBit = 8U;
-constexpr std::uint32_t kSioCompletionLatencyCycles = 40U;
 
 [[nodiscard]] constexpr bool is_halfword_aligned(std::uint32_t address) {
   return (address & 0x1U) == 0;
@@ -103,6 +102,11 @@ constexpr std::uint32_t kSioCompletionLatencyCycles = 40U;
 
 [[nodiscard]] constexpr std::uint16_t read_siocnt(std::uint16_t value) {
   const std::uint16_t mode = serial_mode(value);
+  if (mode == 0 || mode == 0x1000U) {
+    // In normal mode the clock selection, start/busy, SO, transfer length
+    // and IRQ enable bits are readable. An unconnected SI line idles high.
+    return static_cast<std::uint16_t>((value & 0x5F8BU) | 0x0004U);
+  }
   const std::uint16_t uart_external_clock =
       mode == 0x3000U ? static_cast<std::uint16_t>(value & 0x0020U) : 0;
   return static_cast<std::uint16_t>(kSioIdleControlBits | mode | uart_external_clock);
@@ -162,7 +166,7 @@ constexpr std::uint32_t kSioCompletionLatencyCycles = 40U;
   const std::uint32_t cycles_per_bit =
       (siocnt & kSioFastClockBit) != 0 ? kSioFastClockCyclesPerBit
                                        : kSioSlowClockCyclesPerBit;
-  return bits * cycles_per_bit + kSioCompletionLatencyCycles;
+  return bits * cycles_per_bit;
 }
 
 [[nodiscard]] constexpr bool wave_ram_index(std::uint32_t address, std::size_t& index) {
@@ -313,6 +317,7 @@ void IoRegisters::tick(std::uint32_t cycles) {
 
   sio_transfer_active_ = false;
   sio_transfer_cycles_remaining_ = 0;
+  serial_.at(4) &= ~kSioStartBit;
   if ((serial_.at(4) & kSioIrqEnableBit) != 0) {
     interrupts_.request(InterruptSource::serial);
   }

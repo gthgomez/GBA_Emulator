@@ -22,32 +22,13 @@ if(GBA_BUILD_DESKTOP AND NOT SDL3_FOUND)
         "-DCMAKE_PREFIX_PATH pointing at the SDL3 install prefix.")
 endif()
 
-# One authoritative emulator engine: CPU/PPU/APU/bus/scheduler plus the
-# platform-neutral runtime facade. Hosts (desktop, Android, lab) link this
-# target only; platform APIs never enter the core.
+include(cmake/GbaCoreSources.cmake)
 add_library(gba_core STATIC
-    src/core/android_core_bridge.cpp
+    ${GBA_CORE_RUNTIME_SOURCES}
+    # Native qualification utilities omitted from the Android runtime build.
     src/core/android_performance_gate.cpp
-    src/core/android_runtime.cpp
-    src/core/apu.cpp
-    src/core/arm7tdmi.cpp
-    src/core/bios.cpp
     src/core/compatibility_corpus.cpp
-    src/core/core_scheduler.cpp
-    src/core/core_session.cpp
-    src/core/dma_controller.cpp
-    src/core/interrupt_controller.cpp
-    src/core/io_registers.cpp
-    src/core/keypad.cpp
-    src/core/memory_bus.cpp
-    src/core/ppu_background.cpp
-    src/core/ppu_renderer.cpp
-    src/core/ppu_sprites.cpp
-    src/core/ppu_timing.cpp
     src/core/program_harness.cpp
-    src/core/save_state_codec.cpp
-    src/core/timers.cpp
-    src/core/wait_state_control.cpp
 )
 
 target_include_directories(gba_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

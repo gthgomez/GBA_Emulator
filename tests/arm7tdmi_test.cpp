@@ -929,6 +929,26 @@ int main() {
   thumb_cpu.set_register(2, 0x12345678);
   expect(thumb_cpu.step_thumb(thumb_mul_r1_r2).elapsed_cycles == 2,
          "Thumb MUL step early-exits from Rd magnitude, not Rs");
+  {
+    Arm7tdmi shifts;
+    const gba::core::WaitStateControl waitstates;
+    for (const auto opcode : {2, 3, 4, 7}) {
+      for (const auto amount : {0U, 1U, 32U, 255U}) {
+        shifts.set_register(1, 0x80000001U);
+        shifts.set_register(2, amount);
+        const auto shift = thumb_alu(opcode, 2, 1);
+        const auto step = shifts.step_thumb(shift);
+        expect(step.status == ExecuteStatus::executed && step.elapsed_cycles == 2 &&
+                   !step.data_dependent,
+               "Thumb register shift takes one internal cycle for any count");
+        expect(shifts.step_thumb(shift, thumb_memory, waitstates).elapsed_cycles == 2,
+               "timed Thumb register shift charges the same internal cycle");
+      }
+    }
+    expect(shifts.step_thumb(thumb_shift_immediate(0, 1, 2, 1)).elapsed_cycles == 1 &&
+               shifts.step_thumb(thumb_alu(1, 2, 1)).elapsed_cycles == 1,
+           "immediate shift and EOR need no extra internal cycle");
+  }
   thumb_cpu.set_register(0, 5);
   thumb_cpu.set_register(1, 6);
   expect(thumb_cpu.execute_thumb(thumb_add_r2_r0_r1) == ExecuteStatus::executed,
@@ -1157,6 +1177,27 @@ int main() {
          "Thumb LDMIA loads DMA-driven open bus when present");
   expect(thumb_latched_bus_cpu.register_value(3) == 0x10000004,
          "Thumb LDMIA latched-bus read writes back base");
+
+  // EWRAM, palette and VRAM drive the same 16-bit Thumb prefetch bus as ROM.
+  for (const std::uint32_t region : {0x02000000U, 0x05000000U, 0x06000000U}) {
+    for (const std::uint32_t alignment : {0U, 2U}) {
+      const std::uint32_t pc = region + alignment;
+      expect(thumb_memory.write16(pc + 2U, 0x673F), "seed earlier Thumb pipeline halfword");
+      expect(thumb_memory.write16(pc + 4U, 0xC197), "seed current Thumb pipeline halfword");
+      expect(thumb_memory.write16(pc + 6U, 0x2F38), "seed later Thumb pipeline halfword");
+      thumb_open_bus_cpu.set_register(Arm7tdmi::kPc, pc);
+      thumb_open_bus_cpu.set_register(0, 0x040000EEU);
+      expect(thumb_open_bus_cpu.execute_thumb(0x8801, thumb_memory) == ExecuteStatus::executed &&
+                 thumb_open_bus_cpu.register_value(1) == 0xC197,
+             "Thumb LDRH open bus uses PC+4 for both instruction alignments");
+      thumb_open_bus_cpu.set_register(Arm7tdmi::kPc, pc);
+      thumb_open_bus_cpu.set_register(0, 0x040000EFU);
+      expect(thumb_open_bus_cpu.execute_thumb(0x7801, thumb_memory) == ExecuteStatus::executed &&
+                 thumb_open_bus_cpu.register_value(1) == 0xC1,
+             "Thumb LDRB open bus selects the addressed byte of PC+4");
+    }
+  }
+
   thumb_cpu.set_register(13, 0x03000100);
   thumb_cpu.set_register(0, 0xAAAA0000);
   thumb_cpu.set_register(1, 0xBBBB1111);
@@ -1710,6 +1751,32 @@ int main() {
   expect(cpu.execute_arm(ldrb_r3_bios, memory) == ExecuteStatus::executed,
          "execute LDRB from HLE BIOS vector");
   expect(cpu.register_value(3) == 0x04, "LDRB from HLE BIOS vector reads byte zero");
+
+  {
+    Arm7tdmi writer;
+    writer.set_register(0, 0xDEADBEEFU);
+    const auto vector = memory.read32(0);
+    for (const std::uint32_t address : {0U, 0x3FFCU, 0x20000U, 0x01000000U}) {
+      writer.set_register(3, address);
+      for (const std::uint16_t op : {0x6018U, 0x7018U, 0x8018U}) {  // STR, STRB, STRH r0,[r3]
+        expect(writer.execute_thumb(op, memory) == ExecuteStatus::executed,
+               "Thumb store into read-only BIOS or unused aperture retires");
+      }
+      expect(writer.execute_arm(0xE4830004U, memory) == ExecuteStatus::executed &&
+                 writer.register_value(3) == address + 4,
+             "ignored ARM STR still performs post-index writeback");
+      writer.set_register(3, address);
+      expect(writer.execute_arm(0xE8A30003U, memory) == ExecuteStatus::executed &&
+                 writer.register_value(3) == address + 8,
+             "ignored STMIA retires every word and performs writeback");
+    }
+    expect(vector.has_value() && memory.read32(0) == vector && !memory.write32(0, 0),
+           "CPU store leaves vector and raw bus write protection intact");
+    writer.set_register(3, 0x02000008U);
+    expect(writer.execute_thumb(0x6018U, memory) == ExecuteStatus::executed &&
+               memory.read32(0x02000008U) == 0xDEADBEEFU,
+           "Thumb STR into ordinary RAM still writes");
+  }
 
   MemoryBus open_bus_memory;
   expect(open_bus_memory.load_game_pak_rom(rom_with_word(8, 0xE3A02001)),

@@ -268,14 +268,21 @@ int main() {
   dma.write_word_count(0, 1);
   dma.write_control(0, 0x8400);
   const gba::core::CoreSchedulerStepResult dma_step = scheduler.step_arm(kAddR0R0Imm1);
-  expect(dma_step.immediate_dma.channels_executed == 1,
-         "scheduler runs enabled immediate DMA after CPU step");
-  expect(dma_step.immediate_dma.units_transferred == 1,
-         "scheduler reports DMA transfer units");
-  expect(dma_step.immediate_dma.bus_cycles == 9,
+  expect(dma_step.immediate_dma.channels_executed == 0,
+         "immediate DMA remains pending during its three-cycle startup delay");
+  expect(scheduler.scheduler_cycles() == 1,
+         "CPU time advances while immediate DMA is waiting to start");
+  expect(memory.read32(0x03000000).value_or(0) == 0,
+         "immediate DMA leaves destination untouched during startup delay");
+  const auto started_dma = scheduler.advance_devices(2);
+  expect(started_dma.immediate_dma.channels_executed == 1,
+         "scheduler starts immediate DMA at the three-cycle edge");
+  expect(started_dma.immediate_dma.units_transferred == 1,
+         "scheduler reports immediate DMA transfer units");
+  expect(started_dma.immediate_dma.bus_cycles == 9,
          "scheduler reports immediate DMA bus occupancy");
-  expect(scheduler.scheduler_cycles() == 10,
-         "scheduler advances global cycles during immediate DMA bus occupancy");
+  expect(scheduler.scheduler_cycles() == 12,
+         "scheduler advances global cycles through startup and DMA bus occupancy");
   expect_read32(memory, 0x03000000, 0xAABBCCDD, "scheduler DMA copied word");
 
   cpu.reset();
@@ -778,6 +785,28 @@ int main() {
   WaitStateControl waitcnt;
   waitcnt.write_control(WaitStateControl::kStandardGamePakSetting);
   CoreScheduler timed_scheduler(cpu, memory, interrupts, timers, dma, ppu, apu, waitcnt);
+  for (const auto instruction : {0x409AU, 0x40DAU, 0x411AU, 0x41DAU, 0x431AU}) {
+    cpu.reset();
+    memory.reset();
+    timed_scheduler.reset_scheduler_cycles();
+    waitcnt.write_control(0);
+    std::vector<std::uint8_t> shift_rom(16);
+    write_rom_halfword(shift_rom, 0, instruction);
+    write_rom_halfword(shift_rom, 2, kThumbMovR2Imm3);
+    expect(memory.load_game_pak_rom(shift_rom) && cpu.set_cpsr(kThumbStateSupervisor),
+           "prepare Thumb register shift and ORR control in cartridge ROM");
+    cpu.set_register(Arm7tdmi::kPc, kGamePakProgramBase);
+    const auto operation = timed_scheduler.step_from_pc();
+    const auto following = timed_scheduler.step_from_pc();
+    const bool shift = instruction != 0x431AU;
+    expect(operation.step.has_value() &&
+               operation.step->cpu_step.elapsed_cycles == (shift ? 2U : 1U) &&
+               following.fetch_sequential == !shift &&
+               following.fetch_cycles == (shift ? 4U : 2U),
+           "with prefetch off only the register shift breaks the sequential ROM fetch");
+  }
+  timed_scheduler.reset_scheduler_cycles();
+  waitcnt.write_control(WaitStateControl::kStandardGamePakSetting);
   cpu.reset();
   memory.reset();
   timers.reset();
@@ -2004,10 +2033,10 @@ int main() {
       timed_scheduler.step_from_pc();
   expect(hblank_rollover_thumb_branch.step.has_value(),
          "HBlank-sensitive line-rollover Thumb branch reports scheduler step");
-  expect(hblank_rollover_thumb_branch.step->cpu_step.elapsed_cycles == 5,
-         "HBlank-sensitive internal Thumb branch carries the rollover stall");
-  expect(ppu.line_cycle() == 4,
-         "HBlank-sensitive line-rollover Thumb branch advances through the stall");
+  expect(hblank_rollover_thumb_branch.step->cpu_step.elapsed_cycles == 3,
+         "HBlank-sensitive internal Thumb branch retains ordinary timing");
+  expect(ppu.line_cycle() == 2,
+         "HBlank-sensitive line-rollover Thumb branch incurs no status stall");
 
   cpu.reset();
   memory.reset();
@@ -2080,12 +2109,12 @@ int main() {
          "completing Thumb DISPSTAT load reports scheduler step");
   expect(completing_dispstat_load.step->data_access.has_value(),
          "completing Thumb DISPSTAT load reports data access");
-  expect(completing_dispstat_load.step->data_access->pre_access_cycles == 3,
-         "Thumb DISPSTAT load completing on the status edge samples completion");
-  expect(completing_dispstat_load.step->cpu_step.elapsed_cycles == 4,
-         "Thumb DISPSTAT load completing on the status edge carries the transition stall");
-  expect((cpu.register_value(0) & 0x0002U) != 0,
-         "Thumb DISPSTAT completion load observes HBlank at completion");
+  expect(completing_dispstat_load.step->data_access->pre_access_cycles == 2,
+         "Thumb DISPSTAT load completing on the status edge samples before completion");
+  expect(completing_dispstat_load.step->cpu_step.elapsed_cycles == 3,
+         "Thumb DISPSTAT load completing on the status edge keeps ordinary timing");
+  expect((cpu.register_value(0) & 0x0002U) == 0,
+         "Thumb DISPSTAT completion load observes the prior status");
 
   cpu.reset();
   ppu.reset();
@@ -2104,10 +2133,10 @@ int main() {
          "exact-edge Thumb DISPSTAT load reports scheduler step");
   expect(exact_edge_dispstat_load.step->data_access.has_value(),
          "exact-edge Thumb DISPSTAT load reports data access");
-  expect(exact_edge_dispstat_load.step->data_access->pre_access_cycles == 0,
-         "exact-edge Thumb DISPSTAT load keeps the old HBlank bit");
-  expect((cpu.register_value(0) & 0x0002U) == 0,
-         "exact-edge Thumb DISPSTAT load observes HBlank clear");
+  expect(exact_edge_dispstat_load.step->data_access->pre_access_cycles == 2,
+         "exact-edge Thumb DISPSTAT load samples on the HBlank edge");
+  expect((cpu.register_value(0) & 0x0002U) != 0,
+         "exact-edge Thumb DISPSTAT load observes HBlank set");
 
   cpu.reset();
   ppu.reset();
@@ -2128,8 +2157,8 @@ int main() {
          "Thumb DISPSTAT load reports data access");
   expect(dispstat_load.step->data_access->pre_access_cycles == 2,
          "Thumb DISPSTAT load samples at the LCD status data phase");
-  expect(dispstat_load.step->cpu_step.elapsed_cycles == 4,
-         "Thumb DISPSTAT load crossing the status transition carries the status stall");
+  expect(dispstat_load.step->cpu_step.elapsed_cycles == 3,
+         "Thumb DISPSTAT load crossing the status transition keeps ordinary timing");
   expect((cpu.register_value(0) & 0x0002U) != 0,
          "Thumb DISPSTAT load observes HBlank after its data phase");
 
@@ -2153,10 +2182,39 @@ int main() {
          "rollover Thumb DISPSTAT load reports data access");
   expect(rollover_dispstat_load.step->data_access->pre_access_cycles == 2,
          "rollover Thumb DISPSTAT load keeps the LCD status data phase");
-  expect(rollover_dispstat_load.step->cpu_step.elapsed_cycles == 6,
-         "rollover Thumb DISPSTAT load carries the line status stall");
+  expect(rollover_dispstat_load.step->cpu_step.elapsed_cycles == 3,
+         "rollover Thumb DISPSTAT load keeps ordinary timing");
   expect((cpu.register_value(0) & 0x0002U) == 0,
          "rollover Thumb DISPSTAT load observes the cleared HBlank bit");
+
+  // Sweep both IRQ configurations to catch non-monotonic reads as the
+  // display advances through drawing end, flag assertion and line rollover.
+  for (const auto edge : {PpuTiming::kVisibleCycles, PpuTiming::kHblankFlagCycles,
+                          PpuTiming::kCyclesPerLine}) {
+    for (auto start = edge - 5U; start <= edge + 5U; ++start) {
+      for (const bool pending : {false, true}) {
+        cpu.reset();
+        ppu.reset();
+        interrupts.reset();
+        timed_scheduler.reset_scheduler_cycles();
+        expect(cpu.set_cpsr(kThumbStateSupervisor), "enter Thumb for status sweep");
+        cpu.set_register(Arm7tdmi::kPc, kSyntheticProgramBase);
+        cpu.set_register(1, 0x04000004U);
+        if (pending) {
+          interrupts.write_interrupt_enable(2);
+          interrupts.request(InterruptSource::hblank);
+        }
+        ppu.tick(start, interrupts);
+        const auto load = timed_scheduler.step_from_pc();
+        const auto sample = (start + 2U) % PpuTiming::kCyclesPerLine;
+        expect(load.step && load.step->data_access &&
+                   load.step->data_access->pre_access_cycles == 2 &&
+                   load.step->cpu_step.elapsed_cycles == 3 &&
+                   ((cpu.register_value(0) & 2U) != 0) == (sample >= PpuTiming::kHblankFlagCycles),
+               "DISPSTAT follows the sampled raster phase independently of pending IRQs");
+      }
+    }
+  }
 
   cpu.reset();
   timers.reset();
@@ -2184,10 +2242,11 @@ int main() {
          "late-HBlank timer load reports scheduler step");
   expect(late_hblank_timer_load.step->data_access.has_value(),
          "late-HBlank timer load reports data access");
-  expect(late_hblank_timer_load.step->data_access->pre_access_cycles == 3,
-         "IME-masked late-HBlank timer load samples at the data phase");
-  expect(cpu.register_value(0) == 0x0103U,
-         "IME-masked late-HBlank timer load observes timer after data phase");
+  expect(late_hblank_timer_load.step->data_access->pre_access_cycles == 0 &&
+             late_hblank_timer_load.step->cpu_step.elapsed_cycles == 3,
+         "IME-masked late-HBlank timer load keeps ordinary timing");
+  expect(cpu.register_value(0) == 0x0100U,
+         "IME-masked late-HBlank timer load samples the same counter as an unmasked read");
 
   cpu.reset();
   timers.reset();
@@ -2210,10 +2269,11 @@ int main() {
          "early-HBlank timer load reports scheduler step");
   expect(early_hblank_timer_load.step->data_access.has_value(),
          "early-HBlank timer load reports data access");
-  expect(early_hblank_timer_load.step->data_access->pre_access_cycles == 3,
-         "IME-masked early-HBlank timer load samples at the data phase");
-  expect(cpu.register_value(0) == 0x0103U,
-         "IME-masked early-HBlank timer load observes timer after data phase");
+  expect(early_hblank_timer_load.step->data_access->pre_access_cycles == 0 &&
+             early_hblank_timer_load.step->cpu_step.elapsed_cycles == 3,
+         "IME-masked early-HBlank timer load keeps ordinary timing");
+  expect(cpu.register_value(0) == 0x0100U,
+         "IME-masked early-HBlank timer load samples the same counter as an unmasked read");
 
   cpu.reset();
   timers.reset();
@@ -2239,10 +2299,11 @@ int main() {
          "clear-side VBlank timer load reports scheduler step");
   expect(clear_side_timer_load.step->data_access.has_value(),
          "clear-side VBlank timer load reports data access");
-  expect(clear_side_timer_load.step->data_access->pre_access_cycles == 4,
-         "pending HBlank clear-side timer load samples at the line-clear settle point");
-  expect(cpu.register_value(0) == 0x0104U,
-         "pending HBlank clear-side timer load observes timer after clear settle");
+  expect(clear_side_timer_load.step->data_access->pre_access_cycles == 0 &&
+             clear_side_timer_load.step->cpu_step.elapsed_cycles == 3,
+         "pending HBlank clear-side timer load keeps ordinary timing");
+  expect(cpu.register_value(0) == 0x0100U,
+         "pending HBlank clear-side timer load samples the same counter as an unmasked read");
 
   cpu.reset();
   timers.reset();
@@ -2270,10 +2331,11 @@ int main() {
          "long HBlank poll timer load reports scheduler step");
   expect(long_hblank_timer_load.step->data_access.has_value(),
          "long HBlank poll timer load reports data access");
-  expect(long_hblank_timer_load.step->data_access->pre_access_cycles == 2,
-         "long HBlank poll timer load samples before normal completion");
-  expect(cpu.register_value(0) == 0x0102U,
-         "long HBlank poll timer load observes timer at the early sample point");
+  expect(long_hblank_timer_load.step->data_access->pre_access_cycles == 0 &&
+             long_hblank_timer_load.step->cpu_step.elapsed_cycles == 3,
+         "long HBlank poll timer load keeps ordinary timing");
+  expect(cpu.register_value(0) == 0x0100U,
+         "long HBlank poll timer load samples the same counter as an unmasked read");
 
   cpu.reset();
   timers.reset();
@@ -2351,8 +2413,8 @@ int main() {
          "HBlank IWRAM Thumb store executes");
   expect(hblank_iwram_thumb_store.step->cpu_step.memory_timing_applied,
          "HBlank IWRAM Thumb store uses internal data timing");
-  expect(hblank_iwram_thumb_store.step->cpu_step.elapsed_cycles == 1,
-         "HBlank IWRAM Thumb store overlaps the internal store bus cycle");
+  expect(hblank_iwram_thumb_store.step->cpu_step.elapsed_cycles == 2,
+         "HBlank IWRAM Thumb store charges the internal store bus cycle");
   expect_read32(memory, kSyntheticProgramBase + 0x104U, 0x55667788U,
                 "HBlank IWRAM Thumb store writes through the timed scheduler");
 
@@ -2369,39 +2431,46 @@ int main() {
   gba::core::CoreScheduler vblank_scheduler(cpu, memory, interrupts, timers, dma, ppu, apu,
                                             waitcnt, vblank_bios);
   std::vector<std::uint8_t> vblank_irq_rom(256);
-  write_rom_halfword(vblank_irq_rom, 0, 0x4700U);
-  expect(memory.load_game_pak_rom(vblank_irq_rom), "VBlankIntrWait IRQ handler ROM loads");
-  expect(memory.write32(0x03007FFCU, 0x08000001U),
-         "VBlankIntrWait user handler pointer writes");
-  interrupts.write_interrupt_enable(irq_bit(gba::core::InterruptSource::vblank));
-  interrupts.write_ime(1);
-  expect(cpu.set_cpsr(0x0000001FU | 0x20U),
-         "VBlankIntrWait seed enters Thumb system mode");
+  write_rom_halfword(vblank_irq_rom, 0, 0x4770U);    // bx lr
+  write_rom_halfword(vblank_irq_rom, 0x20, 0xDF05U); // swi 5
+  write_rom_halfword(vblank_irq_rom, 0x22, 0x2263U); // mov r2, #99
+  expect(memory.load_game_pak_rom(vblank_irq_rom), "VBlankIntrWait test ROM loads");
+  expect(memory.write32(0x03007FFCU, 0x08000001U), "install Thumb IRQ handler");
+  constexpr auto check_flags = gba::core::BiosHleConstants::kInterruptCheckFlags;
+  expect(memory.write32(check_flags, 0xCAFE0003), "seed old BIOS flags and adjacent halfword");
+  expect(cpu.set_cpsr(0xBF), "enter Thumb system mode with IRQs masked");
   cpu.set_register(Arm7tdmi::kPc, kGamePakProgramBase + 0x20U);
-  ppu.tick(gba::core::PpuTiming::kCyclesPerFrame, interrupts);
-  interrupts.request(gba::core::InterruptSource::vblank);
-  expect(memory.write16(kGamePakProgramBase + 0x20U, 0xDF05U),
-         "VBlankIntrWait seeds Thumb SWI 5");
-  const gba::core::CoreSchedulerFetchStepResult vblank_wait = vblank_scheduler.step_from_pc();
-  expect(vblank_wait.step.has_value(), "VBlankIntrWait SWI 5 executes");
-  expect(vblank_wait.step->cpu_step.status == ExecuteStatus::executed,
-         "VBlankIntrWait SWI 5 reports executed");
-  expect(cpu.register_value(Arm7tdmi::kPc) == kGamePakProgramBase + 0x22U,
-         "VBlankIntrWait SWI 5 advances Thumb PC past SWI");
-  expect(vblank_scheduler.service_pending_irq(),
-         "VBlankIntrWait services pending VBlank IRQ after SWI 5");
-  expect(cpu.register_value(Arm7tdmi::kPc) == 0x18,
-         "VBlankIntrWait IRQ service vectors to BIOS IRQ address");
-  expect(vblank_scheduler.step_from_pc().step.has_value(),
-         "VBlankIntrWait dispatches to user handler");
-  expect(vblank_scheduler.step_from_pc().step.has_value(),
-         "VBlankIntrWait user handler returns to sentinel");
-  const gba::core::CoreSchedulerFetchStepResult vblank_return =
-      vblank_scheduler.step_from_pc();
-  expect(vblank_return.step.has_value(),
-         "VBlankIntrWait sentinel restores interrupted context");
-  expect(cpu.register_value(Arm7tdmi::kPc) != gba::core::BiosHleConstants::kIrqReturnSentinelPc,
-         "VBlankIntrWait sentinel does not stall PC");
+  interrupts.write_interrupt_enable(3);
+  const auto vblank_wait = vblank_scheduler.step_from_pc();
+  expect(vblank_wait.instruction == 0xDF05U && vblank_wait.step &&
+             vblank_wait.step->cpu_step.status == ExecuteStatus::executed,
+         "execute the VBlankIntrWait SWI from the fetched ROM");
+  expect_read32(memory, check_flags, 0xCAFE0002, "discard old VBlank only");
+  expect(interrupts.master_enabled() && !cpu.irq_disabled(), "BIOS enables IRQ service");
+  const auto run_handler = [&](gba::core::InterruptSource source, bool set_bios_flag) {
+    interrupts.request(source);
+    expect(vblank_scheduler.step_from_pc().step->irq_serviced, "waiting CPU admits IRQ");
+    expect(cpu.register_value(15) == 0x18, "admission vectors to BIOS");
+    expect(vblank_scheduler.step_from_pc().step.has_value(), "dispatch user vector");
+    expect(vblank_scheduler.step_from_pc().instruction == 0x4770, "handler returns with bx lr");
+    interrupts.write_interrupt_flags(irq_bit(source));
+    if (set_bios_flag) {
+      const auto flags = memory.read16(check_flags).value();
+      expect(memory.write16(check_flags, flags | irq_bit(source)), "handler records BIOS flag");
+    }
+    expect(vblank_scheduler.step_from_pc().step.has_value(), "resume interrupted context");
+    expect(cpu.register_value(15) == kGamePakProgramBase + 0x22U, "restore next Thumb PC");
+  };
+  run_handler(gba::core::InterruptSource::hblank, true);
+  run_handler(gba::core::InterruptSource::vblank, false);
+  expect(!vblank_scheduler.save_state().hle_work_frames.empty() && cpu.register_value(2) != 99,
+         "acknowledging IF without setting the BIOS flag leaves the caller waiting");
+  run_handler(gba::core::InterruptSource::vblank, true);
+  for (unsigned n = 0; n < 32 && cpu.register_value(2) != 99; ++n) {
+    (void)vblank_scheduler.step_from_pc();
+  }
+  expect(cpu.register_value(2) == 99 && cpu.irq_disabled(), "return to caller and restore CPSR.I");
+  expect_read32(memory, check_flags, 0xCAFE0002, "consume matched flag and preserve other guest bytes");
 
   cpu.reset();
   memory.reset();
@@ -2679,110 +2748,31 @@ int main() {
   }
 
   // ------------------------------------------------------------------
-  // S4 guards: IntrWait (SWI 4) wake phases must stay cycle-exact now that
-  // the busy-spin batches device advancement into deterministic chunks.
+  // Moving the VBlank edge within a 64-cycle idle chunk moves IRQ admission
+  // by exactly the same distance. A pending hardware IF alone cannot finish IntrWait.
   {
-    gba::core::BiosController intr_wait_bios;
-    intr_wait_bios.set_mode(gba::core::BiosExecutionMode::hle);
-    gba::core::CoreScheduler intr_wait_scheduler(cpu, memory, interrupts, timers,
-                                                 dma, ppu, apu, waitcnt,
-                                                 intr_wait_bios);
-    constexpr std::uint16_t kVblankIrqEnableDispstat = 0x0008U;
-    constexpr std::uint32_t kVblankEdge =
-        static_cast<std::uint32_t>(PpuTiming::kVisibleLines) * PpuTiming::kCyclesPerLine;
-
-    auto seed_intr_wait = [&](bool preset_flag) {
-      cpu.reset();
-      memory.reset();
-      timers.reset();
-      ppu.reset();
-      apu.reset();
-      dma.reset();
-      interrupts.reset();
-      intr_wait_scheduler.reset_scheduler_cycles();
-      intr_wait_scheduler.load_state(gba::core::CoreSchedulerState{});
-      std::vector<std::uint8_t> intr_wait_rom(256);
-      write_rom_halfword(intr_wait_rom, 0x20U, 0xDF04U);
-      expect(memory.load_game_pak_rom(intr_wait_rom), "IntrWait guard ROM loads");
-      expect(cpu.set_cpsr(0x0000001FU | 0x20U),
-             "IntrWait guard enters Thumb system mode");
-      cpu.set_register(Arm7tdmi::kPc, kGamePakProgramBase + 0x20U);
-      cpu.set_register(0, 0);  // r0: do not discard old flags
-      cpu.set_register(1, irq_bit(gba::core::InterruptSource::vblank));  // r1: mask
-      interrupts.write_interrupt_enable(
-          irq_bit(gba::core::InterruptSource::vblank));
-      interrupts.write_ime(1);
-      ppu.write_dispstat(kVblankIrqEnableDispstat);
-      ppu.tick(kVblankEdge - 30U, interrupts);
-      expect(!ppu.vblank(), "IntrWait guard starts before the VBlank edge");
-      if (preset_flag) {
-        interrupts.request(gba::core::InterruptSource::vblank);
-      }
+    gba::core::BiosController wait_bios;
+    wait_bios.set_mode(gba::core::BiosExecutionMode::hle);
+    gba::core::CoreScheduler wait(cpu, memory, interrupts, timers, dma, ppu, apu, waitcnt, wait_bios);
+    const auto run = [&](unsigned distance) {
+      cpu.reset(); memory.reset(); interrupts.reset(); timers.reset();
+      dma.reset(); ppu.reset(); apu.reset(); wait.load_state({});
+      std::vector<std::uint8_t> rom(256);
+      write_rom_halfword(rom, 0, 0xDF04);
+      expect(memory.load_game_pak_rom(rom), "load IntrWait edge fixture");
+      expect(cpu.set_cpsr(0x3F), "Thumb system mode");
+      cpu.set_register(15, kGamePakProgramBase);
+      cpu.set_register(1, 1);
+      interrupts.write_interrupt_enable(1);
+      ppu.write_dispstat(0x0008);
+      ppu.tick(PpuTiming::kVisibleLines * PpuTiming::kCyclesPerLine - distance, interrupts);
+      expect(wait.step_from_pc().instruction == 0xDF04, "fetch SWI 4");
+      const auto wake = wait.step_from_pc();
+      expect(wake.step && wake.step->irq_serviced && ppu.vblank(), "admit VBlank during wait");
+      return wait.scheduler_cycles();
     };
-
-    // Control: IF pre-set so the wait exits without spinning.
-    seed_intr_wait(true);
-    const gba::core::CoreSchedulerFetchStepResult intr_wait_control =
-        intr_wait_scheduler.step_from_pc();
-    expect(intr_wait_control.step.has_value() &&
-               intr_wait_control.step->cpu_step.status == ExecuteStatus::executed,
-           "pre-flagged IntrWait executes");
-    // IME is enabled and IF was pre-set, so the scheduler correctly services
-    // the pending IRQ right after the SWI body returns (vectors to 0x18).
-    expect(intr_wait_control.step->irq_serviced,
-           "pre-flagged IntrWait services its already-pending IRQ");
-    const std::uint64_t intr_wait_control_cycles =
-        intr_wait_scheduler.scheduler_cycles();
-    const std::uint32_t intr_wait_control_frame_after = ppu.frame_cycle();
-
-    // Timed run A: the VBlank flag fires naturally mid-wait; batched
-    // advancement must land the wake exactly on the edge 30 cycles ahead.
-    seed_intr_wait(false);
-    const gba::core::CoreSchedulerFetchStepResult intr_wait_timed_a =
-        intr_wait_scheduler.step_from_pc();
-    expect(intr_wait_timed_a.step.has_value() &&
-               intr_wait_timed_a.step->cpu_step.status == ExecuteStatus::executed,
-           "edge-crossing IntrWait executes");
-    const std::uint64_t intr_wait_timed_a_cycles =
-        intr_wait_scheduler.scheduler_cycles();
-    const std::uint32_t intr_wait_timed_a_frame_cycle = ppu.frame_cycle();
-    expect(intr_wait_timed_a_cycles > intr_wait_control_cycles,
-           "edge-crossing IntrWait spins device cycles until the VBlank edge");
-    expect(interrupts.requested(gba::core::InterruptSource::vblank) && ppu.vblank(),
-           "edge-crossing IntrWait wakes on the raised VBlank flag");
-
-    // Timed run B: identical reseed must reproduce run A bit-for-bit.
-    seed_intr_wait(false);
-    [[maybe_unused]] const gba::core::CoreSchedulerFetchStepResult
-        intr_wait_timed_b = intr_wait_scheduler.step_from_pc();
-    expect(intr_wait_scheduler.scheduler_cycles() == intr_wait_timed_a_cycles &&
-               ppu.frame_cycle() == intr_wait_timed_a_frame_cycle,
-           "edge-crossing IntrWait is deterministic across reseeds");
-
-    // Exactness (self-calibrating): the control run charges fetch+return
-    // device cycles, ending its frame clock at edge-30+F+R; the timed run
-    // ends at edge+R. That exposes F, and the total-cycle difference must
-    // equal exactly the 30-F spin to the edge — any batching overshoot
-    // would inflate it beyond 30-F.
-    const std::uint32_t return_device_cycles =
-        intr_wait_timed_a_frame_cycle - kVblankEdge;
-    const std::uint32_t fetch_device_cycles =
-        intr_wait_control_frame_after - (kVblankEdge - 30U) - return_device_cycles;
-    expect(intr_wait_timed_a_cycles - intr_wait_control_cycles ==
-               static_cast<std::uint64_t>(fetch_device_cycles <= 30U
-                                              ? 30U - fetch_device_cycles
-                                              : 0U),
-           "edge-crossing IntrWait wake is cycle-exact under batched "
-           "device advancement");
-
-    cpu.reset();
-    memory.reset();
-    timers.reset();
-    ppu.reset();
-    apu.reset();
-    dma.reset();
-    interrupts.reset();
-    intr_wait_scheduler.load_state(gba::core::CoreSchedulerState{});
+    const auto a = run(30);
+    expect(run(45) == a + 15 && run(30) == a, "VBlank wake tracks the exact edge deterministically");
   }
 
   {

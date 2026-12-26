@@ -9,6 +9,21 @@
 namespace gba::core {
 namespace {
 
+// ARM7TDMI stores to the read-only BIOS and adjacent unused aperture
+// complete without a data abort. Preserve raw bus rejection for debuggers
+// and loaders. A failed access anywhere else is still an execution error.
+[[nodiscard]] bool cpu_store8(MemoryBus& memory, std::uint32_t address, std::uint8_t value) {
+  return memory.write8(address, value) || MemoryBus::region(address) == Region::bios;
+}
+
+[[nodiscard]] bool cpu_store16(MemoryBus& memory, std::uint32_t address, std::uint16_t value) {
+  return memory.write16(address, value) || MemoryBus::region(address) == Region::bios;
+}
+
+[[nodiscard]] bool cpu_store32(MemoryBus& memory, std::uint32_t address, std::uint32_t value) {
+  return memory.write32(address, value) || MemoryBus::region(address) == Region::bios;
+}
+
 struct ShifterResult {
   std::uint32_t value;
   bool carry_valid;
@@ -633,10 +648,10 @@ constexpr std::uint32_t kMirroredOamThumbPrefetchSlowRomCycles = 6;
 [[nodiscard]] std::optional<std::uint32_t> iwram_single_transfer_cycles(
     std::uint32_t fetch_address, std::uint32_t data_address, AccessWidth width, bool load,
     const WaitStateControl& waitcnt) {
-  if (MemoryBus::classify(fetch_address).region != Region::iwram) {
+  if (MemoryBus::region(fetch_address) != Region::iwram) {
     return std::nullopt;
   }
-  const Region data_region = MemoryBus::classify(data_address).region;
+  const Region data_region = MemoryBus::region(data_address);
   // All IWRAM data widths cost one bus cycle. Wider transfers on other data
   // buses retain their existing estimator until separately validated.
   if (width != AccessWidth::byte && data_region != Region::iwram) {
@@ -663,7 +678,7 @@ constexpr std::uint32_t kMirroredOamThumbPrefetchSlowRomCycles = 6;
     return false;
   }
 
-  const Region data_region = MemoryBus::classify(address).region;
+  const Region data_region = MemoryBus::region(address);
   return data_region == Region::ewram || data_region == Region::iwram;
 }
 
@@ -800,7 +815,7 @@ mirrored_oam_cross_rom_block_load_elapsed_cycles(
     return true;
   }
 
-  const Region region = MemoryBus::classify(address).region;
+  const Region region = MemoryBus::region(address);
   if ((region == Region::io || region == Region::unknown || region == Region::bios) &&
       timing.nonsequential != 0 && timing.sequential != 0) {
     // A CPU load can resolve unused data from its pipeline even though the
@@ -835,7 +850,7 @@ mirrored_oam_cross_rom_block_load_elapsed_cycles(
     return 0;
   }
 
-  const Region data_region = MemoryBus::classify(data_address).region;
+  const Region data_region = MemoryBus::region(data_address);
   if (data_region != Region::ewram && data_region != Region::iwram) {
     return 0;
   }
@@ -859,7 +874,7 @@ mirrored_oam_cross_rom_block_load_elapsed_cycles(
     return 0;
   }
 
-  const Region data_region = MemoryBus::classify(data_address).region;
+  const Region data_region = MemoryBus::region(data_address);
   if (data_region != Region::ewram && data_region != Region::iwram) {
     return 0;
   }
@@ -886,13 +901,13 @@ mirrored_oam_cross_rom_block_load_elapsed_cycles(
   const bool load = ((instruction >> 20) & 0x1U) == 1;
   const bool byte_transfer = ((instruction >> 22) & 0x1U) == 1;
   return load && !byte_transfer &&
-         MemoryBus::classify(data_address).region == Region::game_pak_rom;
+         MemoryBus::region(data_address) == Region::game_pak_rom;
 }
 
 [[nodiscard]] bool thumb_word_load_from_game_pak_rom(
     const DecodedThumbMemoryTransferInstruction& decoded, std::uint32_t data_address) {
   return decoded.load && decoded.kind == ThumbMemoryTransferKind::word &&
-         MemoryBus::classify(data_address).region == Region::game_pak_rom;
+         MemoryBus::region(data_address) == Region::game_pak_rom;
 }
 
 [[nodiscard]] std::optional<std::uint32_t> read_arm_pipeline_open_bus_word(
@@ -902,7 +917,23 @@ mirrored_oam_cross_rom_block_load_elapsed_cycles(
 
 [[nodiscard]] std::optional<std::uint32_t> read_thumb_pipeline_open_bus_word(
     const MemoryBus& memory, std::uint32_t pc) {
-  return memory.read32(pc + 4U);
+  const std::uint32_t prefetch_address = pc + 4U;
+  switch (MemoryBus::region(prefetch_address)) {
+    case Region::ewram:
+    case Region::palette:
+    case Region::vram:
+    case Region::game_pak_rom: {
+      // On these 16-bit buses the latest Thumb fetch drives both lanes.
+      // Reading a full word at PC+4 can instead select an adjacent opcode.
+      const auto half = memory.read16(prefetch_address);
+      if (!half.has_value()) {
+        return std::nullopt;
+      }
+      return static_cast<std::uint32_t>(*half) | (static_cast<std::uint32_t>(*half) << 16U);
+    }
+    default:
+      return memory.read32(prefetch_address);
+  }
 }
 
 [[nodiscard]] std::optional<std::uint8_t> read8_or_arm_pipeline_open_bus(
@@ -951,12 +982,6 @@ mirrored_oam_cross_rom_block_load_elapsed_cycles(
   const std::optional<std::uint16_t> value = memory.read16(address);
   if (value.has_value()) {
     return value;
-  }
-  const std::uint32_t prefetch_address = pc + 4U;
-  if (MemoryBus::classify(prefetch_address).region == Region::game_pak_rom) {
-    // The Game Pak fetches one Thumb halfword at a time. A rotated 32-bit
-    // memory read can put the earlier instruction in the selected lane.
-    return memory.read16(prefetch_address);
   }
   const std::optional<std::uint32_t> open_bus =
       read_thumb_pipeline_open_bus_word(memory, pc);
@@ -3109,7 +3134,7 @@ ExecuteStatus Arm7tdmi::execute_thumb_memory_transfer(
           write_info.region == Region::game_pak_save || write_info.region == Region::io
               ? address
               : (address & ~0x3U);
-      return memory.write32(write_address, registers_.at(decoded.rd))
+      return cpu_store32(memory, write_address, registers_.at(decoded.rd))
                  ? ExecuteStatus::executed
                  : ExecuteStatus::unsupported;
     }
@@ -3119,7 +3144,7 @@ ExecuteStatus Arm7tdmi::execute_thumb_memory_transfer(
           write_info.region == Region::game_pak_save || write_info.region == Region::io
               ? address
               : address;
-      return memory.write8(write_address, static_cast<std::uint8_t>(registers_.at(decoded.rd) & 0xFFU))
+      return cpu_store8(memory, write_address, static_cast<std::uint8_t>(registers_.at(decoded.rd) & 0xFFU))
                  ? ExecuteStatus::executed
                  : ExecuteStatus::unsupported;
     }
@@ -3129,7 +3154,7 @@ ExecuteStatus Arm7tdmi::execute_thumb_memory_transfer(
           write_info.region == Region::game_pak_save || write_info.region == Region::io
               ? address
               : (address & ~0x1U);
-      return memory.write16(write_address,
+      return cpu_store16(memory, write_address,
                             static_cast<std::uint16_t>(registers_.at(decoded.rd) & 0xFFFFU))
                  ? ExecuteStatus::executed
                  : ExecuteStatus::unsupported;
@@ -3175,7 +3200,7 @@ ExecuteStatus Arm7tdmi::execute_thumb_block_transfer(
       if (!register_list_contains(decoded.register_list, index)) {
         continue;
       }
-      if (!memory.write32(address, registers_.at(index))) {
+      if (!cpu_store32(memory, address, registers_.at(index))) {
         return ExecuteStatus::unsupported;
       }
       address += 4U;
@@ -3203,13 +3228,13 @@ ExecuteStatus Arm7tdmi::execute_thumb_stack_transfer(
       if (!register_list_contains(decoded.register_list, index)) {
         continue;
       }
-      if (!memory.write32(address, registers_.at(index))) {
+      if (!cpu_store32(memory, address, registers_.at(index))) {
         return ExecuteStatus::unsupported;
       }
       address += 4U;
     }
     if (decoded.extra_register) {
-      if (!memory.write32(address, registers_.at(kLinkRegister))) {
+      if (!cpu_store32(memory, address, registers_.at(kLinkRegister))) {
         return ExecuteStatus::unsupported;
       }
     }
@@ -3296,7 +3321,7 @@ ExecuteStatus Arm7tdmi::execute_swap(const DecodedSwapInstruction& decoded,
     if (!old_value.has_value()) {
       return ExecuteStatus::unsupported;
     }
-    if (!memory.write8(address,
+    if (!cpu_store8(memory, address,
                        static_cast<std::uint8_t>(registers_.at(decoded.rm) & 0xFFU))) {
       return ExecuteStatus::unsupported;
     }
@@ -3308,7 +3333,7 @@ ExecuteStatus Arm7tdmi::execute_swap(const DecodedSwapInstruction& decoded,
   if (!old_value.has_value()) {
     return ExecuteStatus::unsupported;
   }
-  if (!memory.write32(address, registers_.at(decoded.rm))) {
+  if (!cpu_store32(memory, address, registers_.at(decoded.rm))) {
     return ExecuteStatus::unsupported;
   }
   registers_.at(decoded.rd) = old_value.value();
@@ -3548,7 +3573,7 @@ ExecuteStatus Arm7tdmi::execute_arm(std::uint32_t instruction, MemoryBus& memory
             force_user_bank ? user_bank_value(index) : registers_.at(index);
         const std::uint32_t stored_value =
             index == kPc ? raw_value + 12U : raw_value;
-        if (!memory.write32(address, stored_value)) {
+        if (!cpu_store32(memory, address, stored_value)) {
           return ExecuteStatus::unsupported;
         }
         address += 4U;
@@ -3615,7 +3640,7 @@ ExecuteStatus Arm7tdmi::execute_arm(std::uint32_t instruction, MemoryBus& memory
       }
 
       const std::uint32_t halfword_address =
-          MemoryBus::classify(address).region == Region::game_pak_save ? address
+          MemoryBus::region(address) == Region::game_pak_save ? address
                                                                        : (address & ~0x1U);
       const std::optional<std::uint16_t> value =
           read16_or_arm_pipeline_open_bus(memory, halfword_address, registers_.at(kPc));
@@ -3638,7 +3663,7 @@ ExecuteStatus Arm7tdmi::execute_arm(std::uint32_t instruction, MemoryBus& memory
       return ExecuteStatus::unsupported;
     }
 
-    if (!memory.write16(MemoryBus::classify(address).region == Region::game_pak_save
+    if (!cpu_store16(memory, MemoryBus::region(address) == Region::game_pak_save
                             ? address
                             : (address & ~0x1U),
                         static_cast<std::uint16_t>(registers_.at(decoded.rd) & 0xFFFFU))) {
@@ -3707,7 +3732,7 @@ ExecuteStatus Arm7tdmi::execute_arm(std::uint32_t instruction, MemoryBus& memory
   }
 
   if (decoded.byte) {
-    if (!memory.write8(address,
+    if (!cpu_store8(memory, address,
                        static_cast<std::uint8_t>(registers_.at(decoded.rd) & 0xFFU))) {
       return ExecuteStatus::unsupported;
     }
@@ -3726,7 +3751,7 @@ ExecuteStatus Arm7tdmi::execute_arm(std::uint32_t instruction, MemoryBus& memory
     // ARM7TDMI quirk: STR of R15 stores the instruction address plus 12.
     const std::uint32_t stored_value =
         decoded.rd == kPc ? registers_.at(kPc) + 12U : registers_.at(decoded.rd);
-    if (!memory.write32(write_address, stored_value)) {
+    if (!cpu_store32(memory, write_address, stored_value)) {
       return ExecuteStatus::unsupported;
     }
   }
@@ -3880,6 +3905,12 @@ std::optional<ArmElapsedCycleEstimate> Arm7tdmi::runtime_thumb_elapsed_cycles(
   }
 
   const DecodedThumbAluInstruction decoded = decode_thumb_alu(instruction);
+  // GBATEK THUMB.4: register-controlled shifts take 1S + 1I. The
+  // internal cycle is fixed, including when Rs[7:0] is zero.
+  if (decoded.opcode == ThumbAluOpcode::lsl || decoded.opcode == ThumbAluOpcode::lsr ||
+      decoded.opcode == ThumbAluOpcode::asr || decoded.opcode == ThumbAluOpcode::ror) {
+    return ArmElapsedCycleEstimate{2, false, false};
+  }
   if (decoded.opcode != ThumbAluOpcode::mul) {
     return std::nullopt;
   }

@@ -5,6 +5,7 @@
 
 #include "desktop_persistence.hpp"
 #include "desktop_rom_file.hpp"
+#include "rom_identity.hpp"
 #include "save_state_guard.hpp"
 #include "save_type_selection.hpp"
 #include "stb_image_write.h"
@@ -78,6 +79,7 @@ DesktopApp::DesktopApp(HostOptions options)
     : options_(std::move(options)), override_rom_path_(options_.rom_path) {}
 
 DesktopApp::~DesktopApp() {
+  audio_playing_.store(false, std::memory_order_relaxed);
   collect_save_state(true);
   close_all_gamepads();
   if (audio_stream_ != nullptr) {
@@ -146,14 +148,19 @@ bool DesktopApp::init_audio() {
   spec.channels = kAudioChannels;
   spec.freq = static_cast<int>(gba::core::Apu::kAudioSampleRate);
   audio_stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec,
-                                            nullptr, nullptr);
+                                            observe_audio_demand, this);
   if (audio_stream_ == nullptr) {
     std::cerr << "gba-desktop: audio device unavailable (" << SDL_GetError()
               << "); continuing without sound\n";
     return false;
   }
   prime_audio_queue();
-  SDL_ResumeAudioStreamDevice(audio_stream_);
+  if (!SDL_ResumeAudioStreamDevice(audio_stream_)) {
+    report_audio_error("resume");
+    SDL_DestroyAudioStream(audio_stream_);
+    audio_stream_ = nullptr;
+    return false;
+  }
   return true;
 }
 
@@ -212,27 +219,35 @@ bool DesktopApp::load_rom_from_path(const std::string& path, bool allow_rollback
               << ") for " << path << "\n";
   }
   stats_.cartridge_save_loaded = false;
-  save_prefix_ = persistence::save_data_prefix(options_.rom_path, options_.save_directory);
+  const auto identity = options_.save_directory.empty() ? std::string{} : rom_sha256(rom);
+  save_prefix_ = persistence::save_data_prefix(path, options_.save_directory,
+                                               identity, stats_.cartridge_save_kind);
   cartridge_save_path_ = persistence::cartridge_save_path(save_prefix_);
   cartridge_save_enabled_ =
       configured != gba::core::GamePakSaveType::none &&
       runtime_.session().memory().has_game_pak_save();
   cartridge_save_snapshot_.clear();
   cartridge_save_initialized_on_disk_ = false;
+  cartridge_save_on_disk_.reset();
+  legacy_cartridge_save_available_ = false;
   retry_cartridge_save_enable_ = false;
   frames_since_save_flush_ = 0;
 
-  if (cartridge_save_enabled_) {
-    if (!options_.save_directory.empty()) {
-      std::error_code ec;
-      std::filesystem::create_directories(
-          persistence::native_path(options_.save_directory), ec);
-      if (ec) {
-        std::cerr << "gba-desktop: warning: cannot create save directory "
-                  << options_.save_directory << ": " << ec.message() << "\n";
-      }
+  if (!options_.save_directory.empty()) {
+    std::error_code ec;
+    std::filesystem::create_directories(persistence::native_path(options_.save_directory), ec);
+    if (ec) {
+      std::cerr << "gba-desktop: warning: cannot create save directory "
+                << options_.save_directory << ": " << ec.message() << "\n";
     }
+  }
+  if (!allow_rollback && !options_.import_save_path.empty()) {
+    if (!import_initial_cartridge_save(configured)) {
+      return false;
+    }
+  } else if (cartridge_save_enabled_) {
     const auto save_path = persistence::native_path(cartridge_save_path_);
+    const auto save_size = runtime_.session().memory().export_game_pak_save().size();
     std::error_code save_ec;
     const bool recovery_needed = !std::filesystem::exists(save_path, save_ec) &&
         std::filesystem::exists(persistence::native_path(cartridge_save_path_ + ".old"),
@@ -246,11 +261,16 @@ bool DesktopApp::load_rom_from_path(const std::string& path, bool allow_rollback
       std::cerr << "gba-desktop: recovered interrupted save write from "
                 << cartridge_save_path_ << ".old\n";
     }
-    const std::vector<std::uint8_t> existing =
-        cartridge_save_enabled_ ? persistence::read_binary_file(cartridge_save_path_)
-                                : std::vector<std::uint8_t>{};
     if (cartridge_save_enabled_ && std::filesystem::exists(save_path, save_ec)) {
-      if (runtime_.session().memory().import_game_pak_save(configured, existing)) {
+      auto existing = persistence::read_binary_file_checked(
+          cartridge_save_path_, persistence::kMaxCartridgeSaveBytes);
+      if (!existing) {
+        std::cerr << "gba-desktop: could not read the existing cartridge save at " << save_path
+                  << "; cartridge save writes are DISABLED\n";
+        cartridge_save_enabled_ = false;
+        retry_cartridge_save_enable_ = true;
+      } else if (runtime_.session().memory().import_game_pak_save(configured, *existing)) {
+        cartridge_save_on_disk_ = std::move(existing);
         cartridge_save_initialized_on_disk_ = true;
         stats_.cartridge_save_loaded = true;
         std::cerr << "gba-desktop: loaded cartridge save (" << stats_.cartridge_save_kind
@@ -258,8 +278,10 @@ bool DesktopApp::load_rom_from_path(const std::string& path, bool allow_rollback
       } else {
         const auto backup = persistence::backup_file(cartridge_save_path_, ".rejected");
         std::cerr << "gba-desktop: cartridge save rejected (" << stats_.cartridge_save_kind
-                  << ", " << existing.size() << " bytes)";
-        if (backup.has_value()) {
+                  << ", " << existing->size() << " bytes, expected " << save_size << ")";
+        if (backup && persistence::read_binary_file_checked(*backup,
+                persistence::kMaxCartridgeSaveBytes) == existing) {
+          cartridge_save_on_disk_ = std::move(existing);
           std::cerr << "; preserved copy at " << *backup;
         } else {
           // Fail closed: without a preserved copy, flushing this session's
@@ -272,8 +294,22 @@ bool DesktopApp::load_rom_from_path(const std::string& path, bool allow_rollback
         }
         std::cerr << "; starting with a fresh save\n";
       }
+    } else if (cartridge_save_enabled_ && save_ec) {
+      cartridge_save_enabled_ = false;
+      retry_cartridge_save_enable_ = true;
+      std::cerr << "gba-desktop: cannot inspect cartridge save " << save_path
+                << "; cartridge save writes are DISABLED\n";
+    } else if (cartridge_save_enabled_ && !options_.save_directory.empty()) {
+      const auto legacy = persistence::native_path(options_.save_directory) /
+          persistence::native_path(persistence::cartridge_save_path(path)).filename();
+      if (std::filesystem::is_regular_file(legacy, save_ec)) {
+        legacy_cartridge_save_available_ = true;
+        std::cerr << "gba-desktop: legacy raw save at " << legacy
+                  << "; use --import-save to select it for this ROM. If you create progress here first,"
+                     " choose an unused --save-directory when importing.\n";
+      }
     }
-      cartridge_save_snapshot_ = runtime_.session().memory().export_game_pak_save();
+    cartridge_save_snapshot_ = runtime_.session().memory().export_game_pak_save();
   } else {
     // No cartridge-backed save: leave the path empty so shutdown cannot create
     // a spurious zero-length .sav next to the ROM.
@@ -286,6 +322,44 @@ bool DesktopApp::load_rom_from_path(const std::string& path, bool allow_rollback
   clear_input();
   clear_queued_audio();
   next_frame_deadline_ = Clock::now();
+  return true;
+}
+
+bool DesktopApp::import_initial_cartridge_save(gba::core::GamePakSaveType type) {
+  if (!cartridge_save_enabled_) {
+    std::cerr << "gba-desktop: --import-save requires cartridge-backed saving\n";
+    return false;
+  }
+  const auto target = persistence::native_path(cartridge_save_path_);
+  const auto orphan = persistence::native_path(cartridge_save_path_ + ".old");
+  std::error_code ec;
+  if (std::filesystem::symlink_status(target, ec).type() != std::filesystem::file_type::not_found ||
+      std::filesystem::symlink_status(orphan, ec).type() != std::filesystem::file_type::not_found) {
+    std::cerr << "gba-desktop: --import-save needs an unused save slot at " << target << "\n";
+    return false;
+  }
+  auto& memory = runtime_.session().memory();
+  const auto expected_size = memory.export_game_pak_save().size();
+  auto imported = persistence::read_binary_file(options_.import_save_path, expected_size);
+  if (!memory.import_game_pak_save(type, imported)) {
+    std::cerr << "gba-desktop: raw save unreadable or incompatible with "
+              << save_kind_name(type) << " (expected " << expected_size << " bytes)\n";
+    return false;
+  }
+  if (!persistence::write_cartridge_save(cartridge_save_path_, imported, std::nullopt)) {
+    std::cerr << "gba-desktop: could not create the imported save at " << target << "\n";
+    return false;
+  }
+  if (persistence::read_binary_file(cartridge_save_path_, expected_size) != imported) {
+    std::cerr << "gba-desktop: save was published but readback verification failed at "
+              << target << "; inspect the destination before retrying\n";
+    return false;
+  }
+  cartridge_save_snapshot_ = std::move(imported);
+  cartridge_save_on_disk_ = cartridge_save_snapshot_;
+  cartridge_save_initialized_on_disk_ = true;
+  stats_.cartridge_save_loaded = true;
+  std::cerr << "gba-desktop: imported and verified cartridge save at " << target << "\n";
   return true;
 }
 
@@ -464,15 +538,15 @@ bool DesktopApp::flush_cartridge_save(bool force) {
   const auto target = persistence::native_path(cartridge_save_path_);
   std::error_code ec;
   if (current == cartridge_save_snapshot_) {
-    if (!force || !cartridge_save_enabled_ ||
+    if (!force || !cartridge_save_enabled_ || legacy_cartridge_save_available_ ||
         (cartridge_save_initialized_on_disk_ && std::filesystem::is_regular_file(target, ec))) {
       return true;
     }
   }
-  if (!cartridge_save_enabled_ && retry_cartridge_save_enable_ &&
-      persistence::recover_file_orphan(target, ec)) {
-    const bool exists = std::filesystem::exists(target, ec);
-    if (!ec && (!exists || persistence::backup_file(cartridge_save_path_, ".rejected"))) {
+  if (!cartridge_save_enabled_ && retry_cartridge_save_enable_) {
+    const auto status = std::filesystem::symlink_status(target, ec);
+    if (status.type() == std::filesystem::file_type::not_found &&
+        !std::filesystem::exists(persistence::native_path(cartridge_save_path_ + ".old"), ec) && !ec) {
       cartridge_save_enabled_ = true;
       retry_cartridge_save_enable_ = false;
       update_window_title();
@@ -490,13 +564,15 @@ bool DesktopApp::flush_cartridge_save(bool force) {
               << cartridge_save_path_ << "\n";
     return false;
   }
-  if (persistence::write_file_atomic(cartridge_save_path_, current)) {
+  if (persistence::write_cartridge_save(cartridge_save_path_, current, cartridge_save_on_disk_)) {
     cartridge_save_initialized_on_disk_ = true;
+    legacy_cartridge_save_available_ = false;
+    cartridge_save_on_disk_ = current;
     cartridge_save_snapshot_ = std::move(current);
     return true;
   }
   std::cerr << "gba-desktop: failed to write cartridge save: " << cartridge_save_path_
-            << "\n";
+            << "; check permissions and reload if another session changed the save\n";
   return false;
 }
 
@@ -514,8 +590,8 @@ bool DesktopApp::write_save_state(int slot) {
   try {
     // The short capture remains on the emulation thread. Hashing, encoding
     // and file IO run on a private machine, with no live emulator references.
-    auto snapshot = std::make_unique<gba::core::CoreSessionState>(
-        runtime_.session().save_state());
+    auto snapshot = std::make_unique<gba::core::CoreSessionState>();
+    runtime_.session().save_state_into(*snapshot);
     const bool started = save_state_writer_.start(
         path, [snapshot = std::move(snapshot)]() mutable {
           auto machine = std::make_unique<gba::core::CoreSession>();
@@ -571,7 +647,7 @@ bool DesktopApp::read_save_state_path(const std::string& path, const std::string
   // the (heap-resident) DesktopApp against the thread-stack reservation.
   auto scratch = std::make_unique<gba::core::CoreSession>();
   const SaveStateLoadStatus status =
-      load_save_state_for_session(runtime_.session(), blob, *scratch);
+      prepare_save_state_for_session(runtime_.session(), blob, *scratch);
   if (status == SaveStateLoadStatus::decode_failed) {
     std::cerr << "gba-desktop: " << label
               << " failed to load (corrupt, unsupported, or mismatched)\n";
@@ -587,6 +663,33 @@ bool DesktopApp::read_save_state_path(const std::string& path, const std::string
               << " uses a different save type; refusing to load\n";
     return false;
   }
+  if (!cartridge_save_path_.empty()) {
+    const auto restored = scratch->memory().export_game_pak_save();
+    const auto current = runtime_.session().memory().export_game_pak_save();
+    const auto preserve = [&](const auto& bytes) {
+      const auto copy = persistence::preserve_battery_before_state(cartridge_save_path_, bytes);
+      if (!copy) {
+        std::cerr << "gba-desktop: cannot preserve cartridge progress; refusing to load "
+                  << label << "\n";
+        return false;
+      }
+      std::cerr << "gba-desktop: preserved cartridge progress at " << *copy << "\n";
+      return true;
+    };
+    if (current != restored &&
+        (cartridge_save_initialized_on_disk_ || current != cartridge_save_snapshot_) &&
+        !preserve(current)) {
+      return false;
+    }
+    if (cartridge_save_initialized_on_disk_ && cartridge_save_on_disk_ &&
+        *cartridge_save_on_disk_ != current && *cartridge_save_on_disk_ != restored &&
+        !preserve(*cartridge_save_on_disk_)) {
+      return false;
+    }
+  }
+  auto prepared = std::make_unique<gba::core::CoreSessionState>();
+  scratch->save_state_into(*prepared);
+  runtime_.session().load_state(*prepared);
   // Keep held buttons working against the restored session.
   sync_input_mask();
   clear_queued_audio();
@@ -679,6 +782,7 @@ void DesktopApp::update_window_title() {
 }
 
 void DesktopApp::show_controls() {
+  audio_playing_.store(false, std::memory_order_relaxed);
   SDL_ShowSimpleMessageBox(
       SDL_MESSAGEBOX_INFORMATION, "GBA controls",
       "D-pad    Arrow keys\nA / B    Z / X\nStart / Select    Enter / Backspace\n"
@@ -756,54 +860,88 @@ void DesktopApp::handle_event(const union SDL_Event& event) {
   }
 }
 
-void DesktopApp::clear_queued_audio() {
-  if (audio_stream_ != nullptr) {
-    SDL_ClearAudioStream(audio_stream_);
-    if (!paused_ && !mute_) {
-      prime_audio_queue();
-    }
+void SDLCALL DesktopApp::observe_audio_demand(void* context, SDL_AudioStream*, int additional, int) {
+  auto& app = *static_cast<DesktopApp*>(context);
+  if (additional > 0 && app.audio_playing_.load(std::memory_order_relaxed)) {
+    app.audio_short_requests_.fetch_add(1, std::memory_order_relaxed);
+    app.audio_short_source_bytes_.fetch_add(static_cast<unsigned>(additional), std::memory_order_relaxed);
   }
 }
 
-void DesktopApp::prime_audio_queue() {
-  if (audio_stream_ == nullptr) {
+void DesktopApp::report_audio_error(const char* operation) {
+  if (++stats_.audio_stream_errors == 1) {
+    std::cerr << "gba-desktop: audio " << operation << " failed (" << SDL_GetError() << ")\n";
+  }
+}
+
+void DesktopApp::clear_queued_audio() {
+  audio_playing_.store(false, std::memory_order_relaxed);
+  if (!audio_stream_) return;
+  if (!SDL_ClearAudioStream(audio_stream_)) {
+    report_audio_error("clear");
     return;
   }
-  // Restore the same 62.5 ms lead after a queue reset as at startup. Without
-  // this lead, resuming can repeatedly starve the device even on timely frames.
-  const std::array<gba::core::ApuMixedSample, 2048> initial_silence{};
-  if (!SDL_PutAudioStreamData(audio_stream_, initial_silence.data(),
-                              static_cast<int>(sizeof(initial_silence)))) {
-    std::cerr << "gba-desktop: cannot prime audio queue (" << SDL_GetError() << ")\n";
+  if (!paused_ && !mute_ && !rom_dialog_) prime_audio_queue();
+}
+
+bool DesktopApp::prime_audio_queue() {
+  // At 32768 Hz this restores 62.5 ms of source lead.
+  static constexpr std::array<gba::core::ApuMixedSample, 2048> silence{};
+  if (!SDL_PutAudioStreamData(audio_stream_, silence.data(), static_cast<int>(sizeof(silence)))) {
+    report_audio_error("prime");
+    return false;
   }
+  stats_.audio_silence_frames += silence.size();
+  return true;
 }
 
 void DesktopApp::push_audio() {
-  if (audio_stream_ == nullptr || mute_) {
-    return;
-  }
+  if (!audio_stream_ || mute_) return;
   const auto& batch = runtime_.last_audio_batch();
   if (batch.empty()) {
+    audio_playing_.store(false, std::memory_order_relaxed);
     return;
   }
-  constexpr int kBytesPerFrame = kAudioChannels * static_cast<int>(sizeof(std::int16_t));
-  const int queued_bytes = SDL_GetAudioStreamAvailable(audio_stream_);
-  if (queued_bytes > static_cast<int>(kAudioBackpressureFrames) * kBytesPerFrame) {
-    // Sink is not draining (stalled device): drop queued audio instead of
-    // growing memory or falling ever further behind.
-    SDL_ClearAudioStream(audio_stream_);
+
+  constexpr int frame_bytes = sizeof(gba::core::ApuMixedSample);
+  static_assert(frame_bytes == kAudioChannels * sizeof(std::int16_t));
+  const int queued = SDL_GetAudioStreamQueued(audio_stream_);       // Unconverted source bytes.
+  const int available = SDL_GetAudioStreamAvailable(audio_stream_); // Convertible output bytes.
+  if (queued < 0 || available < 0) {
+    report_audio_error("query");
+    return;
   }
-  SDL_PutAudioStreamData(audio_stream_, batch.data(),
-                         static_cast<int>(batch.size() * sizeof(gba::core::ApuMixedSample)));
-  stats_.audio_samples_consumed += batch.size();
-  stats_.audio_buffer_fill = static_cast<std::uint32_t>(
-      SDL_GetAudioStreamAvailable(audio_stream_) / kBytesPerFrame);
-  // Heuristic underrun signal: the device had fully drained its queue when
-  // this frame's samples arrived. It is a proxy for audible glitches, not a
-  // direct measurement of them.
-  if (queued_bytes <= 0) {
-    ++stats_.audio_underruns;
+  if (queued / frame_bytes >= static_cast<int>(kAudioBackpressureFrames)) {
+    // The consumer can drain the stream between the cheap poll and this
+    // exceptional reset. Measure and discard the same source bytes.
+    if (!SDL_LockAudioStream(audio_stream_)) {
+      report_audio_error("lock backlog");
+      return;
+    }
+    const int current = SDL_GetAudioStreamQueued(audio_stream_);
+    const bool discard = current / frame_bytes >= static_cast<int>(kAudioBackpressureFrames);
+    const bool cleared = !discard || SDL_ClearAudioStream(audio_stream_);
+    if (discard && cleared) stats_.audio_dropped_frames += static_cast<unsigned>(current / frame_bytes);
+    const bool unlocked = SDL_UnlockAudioStream(audio_stream_);
+    if (current < 0 || !cleared || !unlocked) {
+      report_audio_error("clear backlog");
+      return;
+    }
+  } else if (available == 0) {
+    ++stats_.audio_empty_polls;
+    const bool recovering = audio_playing_.load(std::memory_order_relaxed);
+    if (!prime_audio_queue()) return;
+    if (recovering) ++stats_.audio_recoveries;
   }
+  if (!SDL_PutAudioStreamData(audio_stream_, batch.data(), static_cast<int>(batch.size() * frame_bytes))) {
+    report_audio_error("submit");
+    return;
+  }
+  stats_.audio_frames_submitted += batch.size();
+  audio_playing_.store(true, std::memory_order_relaxed);
+  const int after = SDL_GetAudioStreamQueued(audio_stream_);
+  if (after < 0) report_audio_error("query after submit");
+  else stats_.audio_buffer_fill = static_cast<std::uint32_t>(after / frame_bytes);
 }
 
 bool DesktopApp::capture_window_screenshot() {
@@ -907,6 +1045,7 @@ int DesktopApp::run() {
     }
     if (quit_requested_) {
       quit_requested_ = false;
+      audio_playing_.store(false, std::memory_order_relaxed);
       if (!session_loaded_ || flush_cartridge_save(true)) {
         break;
       }
@@ -1008,6 +1147,7 @@ int DesktopApp::run() {
     }
   }
 
+  audio_playing_.store(false, std::memory_order_relaxed);
   const auto perf_end = Clock::now();
   if (session_loaded_ && !flush_cartridge_save(true)) {
     std::cerr << "gba-desktop: exiting with unsaved cartridge progress: "
@@ -1025,7 +1165,13 @@ int DesktopApp::run() {
       total > 0.0 ? static_cast<double>(stats_.frames_presented) / total : 0.0;
   std::cerr << "gba-desktop: session ended (" << stats_.frames_presented << " frames, "
             << stats_.host_fps << " fps last window, " << average_fps << " fps average, "
-            << stats_.audio_underruns << " audio underruns)\n";
+            << stats_.audio_empty_polls << " observed empty audio queues)\n";
+  std::cerr << "gba-desktop: audio (source_frames=" << stats_.audio_frames_submitted
+            << ", silence_frames=" << stats_.audio_silence_frames << ", recoveries=" << stats_.audio_recoveries
+            << ", dropped_source_frames=" << stats_.audio_dropped_frames << ", last_queued_frames=" << stats_.audio_buffer_fill
+            << ", short_requests=" << audio_short_requests_.load(std::memory_order_relaxed)
+            << ", short_source_bytes_estimate=" << audio_short_source_bytes_.load(std::memory_order_relaxed)
+            << ", stream_errors=" << stats_.audio_stream_errors << ")\n";
   if (options_.frame_timing) {
     std::cerr << "gba-desktop: presentation intervals (count=" << frame_intervals.count()
               << ", p95_upper_ms=" << frame_intervals.percentile_upper_ms(95)
