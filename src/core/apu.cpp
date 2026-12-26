@@ -16,9 +16,8 @@ constexpr std::uint16_t kFifoBReset = 0x8000;
 constexpr std::uint16_t kSoundCntHStoredMask =
     static_cast<std::uint16_t>(kSoundCntHMask & ~kFifoAReset & ~kFifoBReset);
 constexpr std::uint16_t kMasterEnable = 0x0080;
-// GBATEK SOUNDBIAS: bias level bits 0-9 plus PWM resolution bits 14-15 are
-// writable (0x43FF), not the previously stored 0xC3FF.
-constexpr std::uint16_t kSoundBiasMask = 0x43FF;
+// GBATEK SOUNDBIAS: bias bits 0-9 and both PWM resolution bits 14-15.
+constexpr std::uint16_t kSoundBiasMask = 0xC3FF;
 // Provenance (UNVERIFIED-vs-hardware): the 128 amplitude ratio between PSG
 // full-scale and Direct Sound full-scale keeps legacy output levels stable;
 // exact hardware PWM scaling was never measured against a real unit.
@@ -301,6 +300,20 @@ Apu::State Apu::save_state() const {
 }
 
 bool Apu::load_state(const State& state) {
+  // Check before mutating live state. Invalid periods and phases can make
+  // the mixer divide by zero or read outside the selected wave bank.
+  const auto valid_cursor = [](const auto& channel) {
+    return channel.phase < channel.period_samples;
+  };
+  for (const auto& square : state.square_channels) {
+    if (!valid_cursor(square) || square.duty >= kSquareDutyHighSamples.size()) {
+      return false;
+    }
+  }
+  if (!valid_cursor(state.wave_channel) || state.wave_channel.volume_shift > 4U ||
+      !valid_cursor(state.noise_channel)) {
+    return false;
+  }
   for (const FifoState& fifo_state : state.fifos) {
     if (fifo_state.head >= kFifoCapacity || fifo_state.size > kFifoCapacity ||
         fifo_state.size > fifo_state.samples.size()) {
@@ -646,8 +659,9 @@ std::array<std::int32_t, 4> Apu::psg_channel_outputs() const {
     const std::array<std::uint16_t, kWaveRamHalfwords>& playing_bank =
         wave_ram_banks_.at(wave_bank_select_ ? 1U : 0U);
     const std::uint16_t packed = playing_bank.at(sample_index / 4U);
-    const std::uint8_t nibble_shift =
-        static_cast<std::uint8_t>((3U - (sample_index % 4U)) * 4U);
+    // GBATEK WAVE_RAM: high nibble first inside each little-endian byte.
+    constexpr std::array<unsigned, 4> kNibbleShift{4, 0, 12, 8};
+    const auto nibble_shift = kNibbleShift[sample_index % 4U];
     const std::int32_t sample =
         static_cast<std::int32_t>((packed >> nibble_shift) & 0x0FU) - 8;
     outputs.at(2) = (sample * kPsgScale) >> (wave_channel_.volume_shift - 1U);

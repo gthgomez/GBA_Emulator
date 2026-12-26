@@ -107,6 +107,9 @@ AndroidRuntimeStatus AndroidRuntime::load_rom_at(const std::vector<std::uint8_t>
   if (rom.empty() || !CartridgeRtc::valid_date(initial_clock)) {
     return AndroidRuntimeStatus::invalid_argument;
   }
+  if (rom.size() > MemoryBus::kGamePakRomWindowSize) {
+    return AndroidRuntimeStatus::rom_rejected;
+  }
   session_.reset();
   if (!session_.memory().load_game_pak_rom_at(rom, initial_clock)) {
     return AndroidRuntimeStatus::rom_rejected;

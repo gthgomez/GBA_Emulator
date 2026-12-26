@@ -143,7 +143,10 @@ constexpr std::array<std::uint8_t, 16> kHleBiosVectorBytes{
 
 [[nodiscard]] bool contains_ascii_marker(const std::vector<std::uint8_t>& data,
                                          std::string_view marker) {
-  return std::search(data.begin(), data.end(), marker.begin(), marker.end()) != data.end();
+  // A binary view also searches past embedded NULs, without allocating a copy.
+  if (data.empty()) return false;
+  const std::string_view bytes(reinterpret_cast<const char*>(data.data()), data.size());
+  return bytes.find(marker) != std::string_view::npos;
 }
 
 }  // namespace
@@ -622,7 +625,8 @@ std::optional<GamePakSaveType> MemoryBus::detect_game_pak_save_type() const {
     return std::nullopt;
   }
 
-  const bool has_sram = contains_ascii_marker(rom_bytes(), "SRAM_V");
+  const bool has_sram = contains_ascii_marker(rom_bytes(), "SRAM_V") ||
+                        contains_ascii_marker(rom_bytes(), "SRAM_F_V");
   const bool has_flash128 = contains_ascii_marker(rom_bytes(), "FLASH1M_V");
   const bool has_flash64 = contains_ascii_marker(rom_bytes(), "FLASH512_V") ||
                            contains_ascii_marker(rom_bytes(), "FLASH_V");

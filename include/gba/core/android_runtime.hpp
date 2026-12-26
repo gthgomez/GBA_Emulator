@@ -11,6 +11,8 @@
 
 // Hosts targeting older pinned cores can keep using the deterministic load_rom API.
 #define GBA_ANDROID_RUNTIME_HAS_RTC_SEED 1
+// This engine understands 6-bit EEPROM commands in erased-tail 8 KiB images.
+#define GBA_ANDROID_RUNTIME_HAS_NARROW_EEPROM 1
 
 namespace gba::core {
 

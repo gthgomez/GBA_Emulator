@@ -46,7 +46,12 @@ int main() {
   apu.write_soundcnt_l(0xFFFF);
   expect(apu.soundcnt_l() == 0xFF77, "SOUNDCNT_L masks writable bits");
   apu.write_soundbias(0xFFFF);
-  expect(apu.soundbias() == 0x43FF, "SOUNDBIAS masks writable bits");
+  expect(apu.soundbias() == 0xC3FF, "SOUNDBIAS masks reserved bits 10 through 13");
+  for (std::uint16_t mode = 0; mode < 4; ++mode) {
+    const auto bias = static_cast<std::uint16_t>((mode << 14U) | 0x0200U);
+    apu.write_soundbias(bias);
+    expect(apu.soundbias() == bias, "both SOUNDBIAS resolution bits round-trip");
+  }
   apu.write_wave_ram(2, 0xBEEF);
   expect(apu.wave_ram(2) == 0xBEEF, "enabled APU stores wave RAM");
 
@@ -276,6 +281,20 @@ int main() {
   expect(bank.wave_ram_playing(0) == 0xAAAA, "CPU writes never clobber the playing bank");
   expect(bank.wave_ram(0) == 0x5555, "CPU writes follow the opposite bank after switch");
 
+  Apu sequence;
+  sequence.write_soundcnt_x(0x0080);
+  sequence.write_soundcnt_l(0x4400);
+  sequence.write_wave_ram(0, 0xAB89);  // Low byte 0x89 plays before 0xAB.
+  sequence.write_wave_ram(1, 0xEFCD);
+  sequence.set_wave_bank_select(true);
+  sequence.configure_wave_channel(1, 32);
+  for (int sample = 0; sample < 8; ++sample) {
+    (void)sequence.tick(Apu::kCpuCyclesPerAudioSample);
+    const auto mixed_wave = sequence.last_mixed_sample();
+    expect(mixed_wave.left == sample * 128 && mixed_wave.right == sample * 128,
+           "wave playback advances high nibble first within ascending bytes");
+  }
+
   Apu preserve;
   preserve.write_soundcnt_x(0x0080);
   preserve.write_wave_ram(3, 0xCAFE);
@@ -307,6 +326,27 @@ int main() {
   gba::core::Apu::State corrupt = snapshot;
   corrupt.fifos.at(0).head = Apu::kFifoCapacity;
   expect(!persist.load_state(corrupt), "invalid FIFO head rejects load_state");
+
+  // Invalid oscillator cursors must never become live mixer inputs.
+  const auto reject = [&](const Apu::State& invalid) {
+    expect(!persist.load_state(invalid) && persist.state_hash() == hash_before,
+           "invalid oscillator state rejected without changing active audio");
+  };
+  corrupt = snapshot;
+  corrupt.square_channels[0].period_samples = 0;
+  reject(corrupt);
+  corrupt = snapshot;
+  corrupt.wave_channel.phase = corrupt.wave_channel.period_samples;
+  reject(corrupt);
+  corrupt = snapshot;
+  corrupt.noise_channel.period_samples = 0;
+  reject(corrupt);
+  corrupt = snapshot;
+  corrupt.square_channels[1].duty = 4;
+  reject(corrupt);
+  corrupt = snapshot;
+  corrupt.wave_channel.volume_shift = 5;
+  reject(corrupt);
 
   apu.write_soundcnt_x(0);
   expect(!apu.master_enabled(), "clearing SOUNDCNT_X bit 7 disables master sound");

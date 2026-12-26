@@ -556,6 +556,18 @@ int main() {
          "cartridge save-type detector maps SRAM marker conservatively");
   expect(!bus.has_game_pak_save(),
          "cartridge save-type detection does not mutate configured save backing");
+  auto fram_rom = tiny_rom;
+  put_marker(fram_rom, 0xC0, "SRAM_F_V103");
+  expect(bus.load_game_pak_rom(fram_rom) &&
+             bus.detect_game_pak_save_type() == GamePakSaveType::sram32k,
+         "FRAM variant uses the same 32 KiB save protocol as SRAM");
+  put_marker(fram_rom, 0xD0, "SRAM_V113");
+  expect(bus.load_game_pak_rom(fram_rom) &&
+             bus.detect_game_pak_save_type() == GamePakSaveType::sram32k,
+         "two SRAM aliases identify a single save protocol");
+  put_marker(fram_rom, 0xD0, "FLASH1M_V103");
+  expect(bus.load_game_pak_rom(fram_rom) && !bus.detect_game_pak_save_type(),
+         "FRAM plus Flash is ambiguous and must not select a backing");
   std::vector<std::uint8_t> flash_marker_rom = tiny_rom;
   put_marker(flash_marker_rom, 0xC0, "FLASH1M_V");
   expect(bus.load_game_pak_rom(flash_marker_rom), "Flash marker ROM reloads");

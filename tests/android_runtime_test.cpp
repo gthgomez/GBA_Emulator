@@ -146,6 +146,27 @@ void test_raster_presentation_lifecycle() {
          "reload discards old accumulation and renders a fresh frame");
 }
 
+void test_rejected_replacement() {
+  using namespace gba::core;
+  auto runtime = std::make_unique<AndroidRuntime>();
+  std::vector<std::uint8_t> rom(256);
+  write_word(rom, 0, 0xEAFFFFFEU);
+  for (char c : std::string_view("SRAM_V113")) rom.push_back(c);
+  auto& session = runtime->session();
+  expect(runtime->load_rom(rom) == AndroidRuntimeStatus::ok &&
+             session.memory().write8(0x0E000000, 0x31),
+         "active cartridge has unsaved SRAM progress");
+  const auto hash = session.state_hash();
+  const std::vector<std::uint8_t> oversized(MemoryBus::kGamePakRomWindowSize + 1);
+  expect(runtime->load_rom(oversized) == AndroidRuntimeStatus::rom_rejected &&
+             session.state_hash() == hash,
+         "oversized replacement preserves the active game");
+  expect(runtime->load_rom_at(oversized, {24, 3, 1, 5, 1, 2, 3}) ==
+             AndroidRuntimeStatus::rom_rejected && session.state_hash() == hash &&
+             session.memory().read8(0x0E000000) == 0x31,
+         "clock-seeded replacement also leaves unsaved SRAM intact");
+}
+
 void test_cartridge_clock_boot() {
   using namespace gba::core;
   const CartridgeRtc::Calendar first{24, 2, 28, 3, 23, 59, 59};
@@ -194,6 +215,7 @@ void test_cartridge_clock_boot() {
 }  // namespace
 
 int main() {
+  test_rejected_replacement();
   test_cartridge_clock_boot();
   using gba::core::AndroidRuntime;
   using gba::core::AndroidRuntimeStatus;
