@@ -608,12 +608,45 @@ bool parse_timers_state(Reader& reader, Timers::State& timers) {
   return true;
 }
 
+// This is an extension so that none of the historical offsets (including
+// the ROM field split out by Android) or pre-PSG snapshots need to change.
+void write_psg(std::vector<std::uint8_t>& out, const Apu::PsgState& psg) {
+  write_u8(out, psg.programmed);
+  for (auto reg : psg.registers) write_u16(out, reg);
+  for (auto length : psg.length) write_u16(out, length);
+  for (auto cycles : psg.cycles_until_edge) write_u32(out, cycles);
+  write_fixed(out, psg.envelope_delay.data(), psg.envelope_delay.size());
+  write_u16(out, psg.sweep_shadow);
+  write_u8(out, psg.sweep_delay);
+  write_bool(out, psg.sweep_enabled);
+  write_bool(out, psg.sweep_negated);
+}
+
+bool parse_psg(Reader& reader, Apu::PsgState& psg) {
+  if (!reader.read_u8(psg.programmed) || !psg.active()) return false;
+  for (auto& reg : psg.registers) {
+    if (!reader.read_u16(reg)) return false;
+  }
+  for (auto& length : psg.length) {
+    if (!reader.read_u16(length)) return false;
+  }
+  for (auto& cycles : psg.cycles_until_edge) {
+    if (!reader.read_u32(cycles)) return false;
+  }
+  return reader.read_fixed(psg.envelope_delay.data(), psg.envelope_delay.size()) &&
+         reader.read_u16(psg.sweep_shadow) && reader.read_u8(psg.sweep_delay) &&
+         reader.read_bool(psg.sweep_enabled) && reader.read_bool(psg.sweep_negated);
+}
+
 bool parse_extensions(Reader& reader, PpuTiming::State& ppu, MemoryBus::State& memory,
+                      Apu::PsgState& psg,
                       std::uint32_t version) {
-  if (reader.at_end()) return true;
+  if (reader.at_end()) return version < 14;
   std::uint8_t flags = 0;
-  const unsigned allowed = version >= 13 ? 63 : version >= 12 ? 31 : version >= 11 ? 15 : 7;
+  const unsigned allowed = version >= 14 ? 127 : version >= 13 ? 63 :
+                           version >= 12 ? 31 : version >= 11 ? 15 : 7;
   if (!reader.read_u8(flags) || flags == 0 || flags > allowed) return false;
+  if (version == 14 && !(flags & 64U)) return false;
   if ((flags & 1U) && !reader.read_fixed(ppu.layer_enables.data(), ppu.layer_enables.size())) return false;
   if (flags & 2U) {
     auto& oam = ppu.evaluated_oam.emplace();
@@ -651,7 +684,7 @@ bool parse_extensions(Reader& reader, PpuTiming::State& ppu, MemoryBus::State& m
     }
     if (!ppu.text.active()) return false;
   }
-  return true;
+  return !(flags & 64U) || parse_psg(reader, psg);
 }
 
 bool parse_dma_state(Reader& reader, DmaController::State& dma, std::uint32_t version) {
@@ -944,7 +977,7 @@ std::vector<std::uint8_t> SaveStateCodec::encode(const CoreSession& session) {
               memory->game_pak_rom.size() + memory->game_pak_save.size());
 
   write_u32(out, kMagic);
-  write_u32(out, kVersion);
+  write_u32(out, apu.psg.active() ? kVersion : kBaseVersion);
   write_u64(out, session.state_hash());
 
   write_cpu_state(out, cpu);
@@ -961,14 +994,16 @@ std::vector<std::uint8_t> SaveStateCodec::encode(const CoreSession& session) {
   write_io_state(out, io);
   write_scheduler_state(out, machine->scheduler);
   write_u8(out, ppu.vertical_window_mask);
-  // With no clock or display history, the historical payload layout is unchanged.
+  // Emit the extension block only for state which cannot be derived at load.
   const bool layers = ppu.layer_enables != decltype(ppu.layer_enables){};
   const bool affine = ppu.mosaic_row != 0 || ppu.affine_origins != PpuTiming::AffineOrigins{};
   const bool text = ppu.text.active();
-  if (layers || ppu.evaluated_oam || affine || memory->rtc || memory->eeprom.active() || text) {
+  if (layers || ppu.evaluated_oam || affine || memory->rtc || memory->eeprom.active() ||
+      text || apu.psg.active()) {
     write_u8(out, (layers ? 1U : 0U) | (ppu.evaluated_oam ? 2U : 0U) |
                   (affine ? 4U : 0U) | (memory->rtc ? 8U : 0U) |
-                  (memory->eeprom.active() ? 16U : 0U) | (text ? 32U : 0U));
+                  (memory->eeprom.active() ? 16U : 0U) | (text ? 32U : 0U) |
+                  (apu.psg.active() ? 64U : 0U));
     if (layers) write_fixed(out, ppu.layer_enables.data(), ppu.layer_enables.size());
     if (ppu.evaluated_oam) write_fixed(out, ppu.evaluated_oam->data(), ppu.evaluated_oam->size());
     if (affine) {
@@ -996,6 +1031,7 @@ std::vector<std::uint8_t> SaveStateCodec::encode(const CoreSession& session) {
       for (const auto cycle : ppu.text.enabled_at) write_u16(out, cycle);
       for (const auto& tile : ppu.text.tile) write_fixed(out, tile.data(), tile.size());
     }
+    if (apu.psg.active()) write_psg(out, apu.psg);
   }
   return out;
 }
@@ -1055,7 +1091,8 @@ SaveStateDecodeResult SaveStateCodec::decode_into(
       !parse_io_state(reader, io) ||
       !parse_scheduler_state(reader, scheduler, version) ||
       (version >= 7 && !reader.read_u8(ppu.vertical_window_mask)) ||
-      (version >= 10 && !parse_extensions(reader, ppu, *memory, version)) || !reader.at_end()) {
+      (version >= 10 && !parse_extensions(reader, ppu, *memory, apu.psg, version)) ||
+      !reader.at_end()) {
     return {SaveStateDecodeStatus::corrupt_payload, version, encoded_hash};
   }
 

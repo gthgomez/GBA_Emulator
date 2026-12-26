@@ -200,6 +200,11 @@ constexpr std::uint32_t kSioFastClockCyclesPerBit = 8U;
   }
 }
 
+[[nodiscard]] constexpr bool psg_register(std::uint32_t address) {
+  return address >= IoRegisters::kPsgBase && address < IoRegisters::kSoundcntL &&
+         !zero_read_hole(address).has_value();
+}
+
 [[nodiscard]] constexpr std::uint16_t low16(std::uint32_t value) {
   return static_cast<std::uint16_t>(value & 0xFFFFU);
 }
@@ -245,12 +250,15 @@ constexpr std::uint32_t kSioFastClockCyclesPerBit = 8U;
       break;
   }
 
-  if (is_lcd_control_address(address)) {
+  if (is_lcd_control_address(address) || psg_register(address)) {
     return true;
   }
 
   std::size_t index = 0;
   std::uint32_t offset = 0;
+  if (wave_ram_index(address, index)) {
+    return true;
+  }
   if (timer_index(address, index, offset)) {
     return offset == 0 || offset == 2;
   }
@@ -323,9 +331,6 @@ void IoRegisters::tick(std::uint32_t cycles) {
   }
 }
 
-bool IoRegisters::sio_transfer_active() const {
-  return sio_transfer_active_;
-}
 
 std::uint32_t IoRegisters::sio_transfer_cycles_remaining() const {
   return sio_transfer_cycles_remaining_;
@@ -336,27 +341,10 @@ std::optional<std::uint16_t> IoRegisters::read16(std::uint32_t address) const {
     return std::nullopt;
   }
 
+  if (psg_register(address)) {
+    return apu_.read_psg((address - kPsgBase) / 2U);
+  }
   switch (address) {
-    case 0x04000060U:
-      return 0x007FU;
-    case 0x04000062U:
-      return 0xFFC0U;
-    case 0x04000064U:
-      return 0x4000U;
-    case 0x04000068U:
-      return 0xFFC0U;
-    case 0x0400006CU:
-      return 0x4000U;
-    case 0x04000070U:
-      return 0x00E0U;
-    case 0x04000072U:
-      return 0xE000U;
-    case 0x04000074U:
-      return 0x4000U;
-    case 0x04000078U:
-      return 0xFF00U;
-    case 0x0400007CU:
-      return 0x40FFU;
     case kDispstat:
       return ppu_.dispstat();
     case kVcount:
@@ -473,11 +461,25 @@ std::optional<std::uint32_t> IoRegisters::read32(std::uint32_t address) const {
   return combine16(low.value(), high.value());
 }
 
+bool IoRegisters::write_psg_byte(std::uint32_t address, std::uint8_t value) {
+  if (!psg_register(address & ~1U)) {
+    return false;
+  }
+  const auto shift = (address & 1U) * 8U;
+  apu_.write_psg((address - kPsgBase) / 2U, static_cast<std::uint16_t>(value << shift),
+                 static_cast<std::uint16_t>(0xFFU << shift));
+  return true;
+}
+
 bool IoRegisters::write16(std::uint32_t address, std::uint16_t value) {
   if (!is_halfword_aligned(address)) {
     return false;
   }
 
+  if (psg_register(address)) {
+    apu_.write_psg((address - kPsgBase) / 2U, value);
+    return true;
+  }
   switch (address) {
     case kDispstat:
       if (ppu_.recheck_vcount_match(value) && ppu_.vcount_irq_enabled()) {

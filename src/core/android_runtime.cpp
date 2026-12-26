@@ -89,7 +89,9 @@ namespace {
 }  // namespace
 
 AndroidRuntime::AndroidRuntime()
-    : render_control_{0, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}} {}
+    : rasters_(2), render_control_{0, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}} {
+  last_audio_batch_.reserve(Apu::kAudioBufferCapacity);
+}
 
 AndroidRuntimeStatus AndroidRuntime::reset() {
   session_.reset();
@@ -106,6 +108,9 @@ AndroidRuntimeStatus AndroidRuntime::load_rom_at(const std::vector<std::uint8_t>
                                                 const CartridgeRtc::Calendar& initial_clock) {
   if (rom.empty() || !CartridgeRtc::valid_date(initial_clock)) {
     return AndroidRuntimeStatus::invalid_argument;
+  }
+  if (rom.size() > MemoryBus::kGamePakRomWindowSize) {
+    return AndroidRuntimeStatus::rom_rejected;
   }
   session_.reset();
   if (!session_.memory().load_game_pak_rom_at(rom, initial_clock)) {
@@ -204,26 +209,26 @@ class ScopedScanlineObserver {
 }  // namespace
 
 void AndroidRuntime::capture_scanline(std::uint16_t scanline) {
-  // A completed scratch frame is frozen until a normally completed call can
-  // publish it. A long DMA may advance into a later frame in the same step.
-  if (raster_ready_) {
+  // A single guest step can run past the frame boundary. Keep the completed
+  // picture frozen and sample the following rows while their PPU state is live.
+  auto& current = rasters_[current_raster_];
+  auto& target = current.ready() ? rasters_[1U - current_raster_] : current;
+  if (target.ready()) {
     return;
   }
-  if (scanline != next_scanline_) {
-    next_scanline_ = 0;
-    supported_scanlines_ = 0;
+  if (scanline != target.next_scanline) {
+    target.reset();
   }
   // After a midframe restore, wait for row zero instead of filling missing
   // rows from an unrelated memory snapshot.
-  if (scanline != next_scanline_) {
+  if (scanline != target.next_scanline) {
     return;
   }
-  const auto stats = accumulating_renderer_.render_scanline(
+  const auto stats = target.renderer.render_scanline(
       session_.memory(), session_.ppu().scanline_render_control(), scanline,
       session_.ppu().evaluated_oam());
-  supported_scanlines_ += stats.supported_mode ? 1U : 0U;
-  ++next_scanline_;
-  raster_ready_ = next_scanline_ == PpuRenderer::kScreenHeight;
+  target.supported_scanlines += stats.supported_mode ? 1U : 0U;
+  ++target.next_scanline;
 }
 
 AndroidRuntimeFrameResult AndroidRuntime::step_frame_with_fetch_trace(
@@ -239,9 +244,9 @@ AndroidRuntimeFrameResult AndroidRuntime::step_frame_with_fetch_trace(
   const std::uint64_t scheduler_cycles = session_.scheduler().scheduler_cycles();
   if (presentation_generation_ != session_.state_generation() ||
       presentation_cycles_ != scheduler_cycles) {
-    next_scanline_ = 0;
-    supported_scanlines_ = 0;
-    raster_ready_ = false;
+    for (auto& raster : rasters_) {
+      raster.reset();
+    }
   }
   presentation_generation_ = session_.state_generation();
   const ScopedScanlineObserver observer(session_.scheduler(),
@@ -296,12 +301,17 @@ AndroidRuntimeFrameResult AndroidRuntime::step_frame_with_fetch_trace(
   // cycle budget was met and stepping stopped for a normal reason; otherwise
   // the presentation surfaces are stale and frame_complete stays false.
   result.frame_complete = frame_cycle_budget_met && !abnormal_stop;
-  if (result.frame_complete && raster_ready_) {
-    renderer_ = accumulating_renderer_;
-    result.rendered_scanlines = supported_scanlines_;
-    raster_ready_ = false;
-    next_scanline_ = 0;
-    supported_scanlines_ = 0;
+  auto& current = rasters_[current_raster_];
+  if (result.frame_complete && current.ready()) {
+    renderer_ = current.renderer;
+    result.rendered_scanlines = current.supported_scanlines;
+    current.reset();
+    current_raster_ = 1U - current_raster_;
+    // A multi-frame transfer can skip the following frame altogether.
+    // Never splice its rows into a different guest frame.
+    if (result.run.scheduler_cycles - cycle_target >= PpuTiming::kCyclesPerFrame) {
+      rasters_[current_raster_].reset();
+    }
   }
   presentation_cycles_ = result.run.scheduler_cycles;
 

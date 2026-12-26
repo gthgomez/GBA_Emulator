@@ -44,6 +44,37 @@ int main() {
   expect(!interrupts.irq_line(), "acknowledged IF lowers IRQ line");
   expect(!interrupts.irq_line_active(), "inline IRQ line clears after acknowledgement");
 
+  // Compare a single batched update with an independent absolute-clock
+  // calculation, including partial periods above the 32-bit cycle boundary.
+  for (unsigned rate = 0; rate < 4; ++rate) {
+    const unsigned period = 1U << (rate == 0 ? 0 : 4 + 2 * rate);
+    for (unsigned phase = 0; phase < period; ++phase) {
+      for (unsigned delay = 0; delay < 2; ++delay) {
+        for (unsigned cycles : {1U, 3U, 2 * period - 1, 2 * period, 3 * period + 1}) {
+          Timers test;
+          Timers::State state{};
+          state.cycle_counter = (1ULL << 33) + phase;
+          auto& t = state.timers[0];
+          t.counter = 0xfffe;
+          t.control = 0xc0 | rate;
+          t.enable_delay_cycles = delay;
+          expect(test.load_state(state), "load arbitrary timer alignment");
+          InterruptController irq;
+          const auto events = test.tick(cycles, irq);
+          const auto ticks = (phase + cycles) / period - (phase + delay) / period;
+          expect(test.counter(0) == ((0xfffe + ticks) & 0xffff),
+                 "prescaler preserves absolute phase across short batches");
+          expect(events.first_irq_cycle.has_value() == (ticks >= 2),
+                 "timer interrupt only at overflow");
+          if (ticks >= 2) {
+            expect(*events.first_irq_cycle == ((phase + delay) / period + 2) * period - phase,
+                   "timer interrupt at exact overflow cycle");
+          }
+        }
+      }
+    }
+  }
+
   Timers timers;
   expect(timers.counter(0) == 0, "timer0 counter resets");
   expect(timers.reload(0) == 0, "timer0 reload resets");

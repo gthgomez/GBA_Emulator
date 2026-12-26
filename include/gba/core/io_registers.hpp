@@ -30,6 +30,7 @@ class IoRegisters {
   static constexpr std::uint32_t kBg1Cnt = 0x0400000A;
   static constexpr std::uint32_t kBg2Cnt = 0x0400000C;
   static constexpr std::uint32_t kBg3Cnt = 0x0400000E;
+  static constexpr std::uint32_t kPsgBase = 0x04000060;
   static constexpr std::uint32_t kSoundcntL = 0x04000080;
   static constexpr std::uint32_t kSoundcntH = 0x04000082;
   static constexpr std::uint32_t kSoundcntX = 0x04000084;
@@ -57,10 +58,11 @@ class IoRegisters {
   // Serial-transfer progress, exposed so the IntrWait batching loop can bound
   // its device-advance chunks by the serial completion edge (otherwise a chunk
   // can overshoot it and delay the observed transfer-complete cycle).
-  [[nodiscard]] bool sio_transfer_active() const;
+  [[nodiscard]] bool sio_transfer_active() const { return sio_transfer_active_; }
   [[nodiscard]] std::uint32_t sio_transfer_cycles_remaining() const;
   [[nodiscard]] std::optional<std::uint16_t> read16(std::uint32_t address) const;
   [[nodiscard]] std::optional<std::uint32_t> read32(std::uint32_t address) const;
+  [[nodiscard]] bool write_psg_byte(std::uint32_t address, std::uint8_t value);
   [[nodiscard]] bool write16(std::uint32_t address, std::uint16_t value);
   [[nodiscard]] bool write32(std::uint32_t address, std::uint32_t value);
 

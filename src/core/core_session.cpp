@@ -21,8 +21,12 @@ bool io_write32(void* context, std::uint32_t address, std::uint32_t value) {
   return static_cast<IoRegisters*>(context)->write32(address, value);
 }
 
+bool io_write8(void* context, std::uint32_t address, std::uint8_t value) {
+  return static_cast<IoRegisters*>(context)->write_psg_byte(address, value);
+}
+
 MemoryBusIoCallbacks io_callbacks(IoRegisters& io) {
-  return {&io, io_read16, io_read32, io_write16, io_write32};
+  return {&io, io_read16, io_read32, io_write16, io_write32, io_write8};
 }
 
 }  // namespace
@@ -231,9 +235,13 @@ std::uint64_t CoreSession::state_generation() const {
 }
 
 std::uint64_t CoreSession::state_hash() const {
+  return compute_state_hash(true);
+}
+
+std::uint64_t CoreSession::compute_state_hash(bool include_rom) const {
   StateHasher hasher;
   hasher.add_u64(cpu_.state_hash());
-  hasher.add_u64(memory_.state_hash());
+  hasher.add_u64(memory_.compute_state_hash(include_rom));
   hasher.add_u64(interrupts_.state_hash());
   hasher.add_u64(timers_.state_hash());
   hasher.add_u64(dma_.state_hash());

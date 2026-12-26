@@ -77,6 +77,26 @@ class Apu {
     bool narrow_lfsr = false;
   };
 
+  // The guest registers include write-only frequency and length latches.
+  // Existing channel fields hold the live volume, duty, waveform cursor
+  // and LFSR. Clock dividers below are in 16.78 MHz CPU cycles.
+  struct PsgState {
+    std::uint8_t programmed = 0;
+    std::array<std::uint16_t, 16> registers{};
+    std::array<std::uint16_t, 4> length{};
+    std::array<std::uint32_t, 4> cycles_until_edge{};
+    std::array<std::uint8_t, 4> envelope_delay{};
+    std::uint16_t sweep_shadow = 0;
+    std::uint8_t sweep_delay = 0;
+    bool sweep_enabled = false;
+    bool sweep_negated = false;
+
+    [[nodiscard]] bool active() const { return programmed != 0; }
+    [[nodiscard]] bool controls(std::size_t channel) const {
+      return (programmed & (1U << channel)) != 0;
+    }
+  };
+
   struct State {
     std::uint16_t soundcnt_l = 0;
     std::uint16_t soundcnt_h = 0;
@@ -90,6 +110,7 @@ class Apu {
     std::array<SquareChannelState, 2> square_channels{};
     WaveChannelState wave_channel{};
     NoiseChannelState noise_channel{};
+    PsgState psg{};
     std::array<ApuMixedSample, kAudioBufferCapacity> audio_buffer_samples{};
     std::size_t audio_buffer_head = 0;
     std::size_t audio_buffer_size = 0;
@@ -109,6 +130,10 @@ class Apu {
   void write_soundcnt_h(std::uint16_t value);
   void write_soundcnt_x(std::uint16_t value);
   void write_soundbias(std::uint16_t value);
+  // Register indices are halfword offsets from SOUND1CNT_L.
+  [[nodiscard]] std::uint16_t read_psg(std::size_t index) const;
+  void write_psg(std::size_t index, std::uint16_t value,
+                 std::uint16_t lanes = 0xFFFF);
   void set_wave_bank_select(bool playing_bank);
   void write_wave_ram(std::size_t index, std::uint16_t value);
   void write_fifo(DirectSoundChannel channel, std::uint32_t value);
@@ -200,6 +225,7 @@ class Apu {
   std::array<SquareChannel, 2> square_channels_;
   WaveChannel wave_channel_;
   NoiseChannel noise_channel_;
+  PsgState psg_;
   AudioBuffer audio_buffer_;
   std::uint64_t frame_step_count_;
   std::uint64_t audio_sample_count_;
@@ -218,6 +244,10 @@ class Apu {
   void push_audio_sample(ApuMixedSample sample);
   void generate_audio_sample();
   void advance_psg_generators();
+  void trigger_psg(std::size_t channel);
+  void clock_psg_frame(const ApuFrameStep& step);
+  void advance_psg_cycles(std::uint32_t cycles);
+  void sweep_frequency(bool update);
   void clear_sound_circuit();
 };
 

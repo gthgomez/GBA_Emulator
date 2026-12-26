@@ -747,6 +747,14 @@ int main() {
          "alpha blend mixes BG0 green with the backdrop at EVA=EVB=8");
   expect(renderer.pixel(1, 0) == kBackdrop,
          "non-first-target pixels skip alpha blending");
+  // Selecting the backdrop as both targets cannot create a second layer.
+  // EVA + EVB != 16 makes an accidental self-blend observable.
+  alpha_control.bldcnt = 0x2061;
+  alpha_control.bldalpha = 0x0000;
+  const auto lone_backdrop = renderer.render_scanline(memory, alpha_control, 0);
+  expect(renderer.pixel(0, 0) == 0 && lone_backdrop.blend_pixels == 1 &&
+             renderer.pixel(1, 0) == kBackdrop,
+         "alpha mixes the actual BG0 and backdrop but never a lone backdrop");
   alpha_control.bldcnt = 0x0041;
   [[maybe_unused]] const auto no_alpha_target_stats =
       renderer.render_scanline(memory, alpha_control, 0);

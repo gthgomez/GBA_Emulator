@@ -80,6 +80,40 @@ void test_hblank_scroll_rendering(bool long_transfer) {
   }
 }
 
+void test_dma_crossing_visible_boundary() {
+  using namespace gba::core;
+  auto runtime = std::make_unique<AndroidRuntime>();
+  std::vector<std::uint8_t> rom(4096, 0);
+  write_word(rom, 0, 0xEAFFFFFEU);
+  expect(runtime->load_rom(rom) == AndroidRuntimeStatus::ok,
+         "DMA boundary fixture loads ARM loop");
+  auto& session = runtime->session();
+  expect(session.memory().write16(0x05000000U, 1), "seed initial backdrop");
+  // One immediate 32-bit EWRAM transfer runs into the next visible frame.
+  auto& dma = session.dma();
+  dma.write_source(3, 0x02001000U);
+  dma.write_destination(3, 0x02002000U);
+  dma.write_word_count(3, 26'000);
+  dma.write_control(3, 0x8540U);
+  const auto first = runtime->step_frame(500'000);
+  const auto& ppu = session.ppu();
+  const auto prefix = ppu.vcount() + (ppu.line_cycle() >= PpuTiming::kVisibleCycles ? 1U : 0U);
+  expect(first.run.scheduler_cycles / PpuTiming::kCyclesPerFrame == 1 &&
+             prefix > 0 && prefix < PpuTiming::kVisibleLines,
+         "DMA really ends partway through the second visible frame");
+  expect(first.frame_complete && first.rendered_scanlines == PpuTiming::kVisibleLines &&
+             runtime->pixel(0, 0) == 1 && runtime->pixel(0, 159) == 1,
+         "first complete surface remains intact across a DMA overrun");
+  expect(session.memory().write16(0x05000000U, 2), "change the later backdrop");
+  const auto second = runtime->step_frame(500'000);
+  expect(second.frame_complete && second.rendered_scanlines == PpuTiming::kVisibleLines,
+         "rows captured during the DMA carry into the following frame");
+  for (std::uint16_t row = 0; row < PpuTiming::kVisibleLines; ++row) {
+    expect(runtime->pixel(0, row) == (row < prefix ? 1 : 2),
+           "each row preserves the backdrop at its actual sampling time");
+  }
+}
+
 void test_raster_presentation_lifecycle() {
   using namespace gba::core;
   auto owned_runtime = std::make_unique<AndroidRuntime>();
@@ -146,6 +180,27 @@ void test_raster_presentation_lifecycle() {
          "reload discards old accumulation and renders a fresh frame");
 }
 
+void test_rejected_replacement() {
+  using namespace gba::core;
+  auto runtime = std::make_unique<AndroidRuntime>();
+  std::vector<std::uint8_t> rom(256);
+  write_word(rom, 0, 0xEAFFFFFEU);
+  for (char c : std::string_view("SRAM_V113")) rom.push_back(c);
+  auto& session = runtime->session();
+  expect(runtime->load_rom(rom) == AndroidRuntimeStatus::ok &&
+             session.memory().write8(0x0E000000, 0x31),
+         "active cartridge has unsaved SRAM progress");
+  const auto hash = session.state_hash();
+  const std::vector<std::uint8_t> oversized(MemoryBus::kGamePakRomWindowSize + 1);
+  expect(runtime->load_rom(oversized) == AndroidRuntimeStatus::rom_rejected &&
+             session.state_hash() == hash,
+         "oversized replacement preserves the active game");
+  expect(runtime->load_rom_at(oversized, {24, 3, 1, 5, 1, 2, 3}) ==
+             AndroidRuntimeStatus::rom_rejected && session.state_hash() == hash &&
+             session.memory().read8(0x0E000000) == 0x31,
+         "clock-seeded replacement also leaves unsaved SRAM intact");
+}
+
 void test_cartridge_clock_boot() {
   using namespace gba::core;
   const CartridgeRtc::Calendar first{24, 2, 28, 3, 23, 59, 59};
@@ -194,6 +249,7 @@ void test_cartridge_clock_boot() {
 }  // namespace
 
 int main() {
+  test_rejected_replacement();
   test_cartridge_clock_boot();
   using gba::core::AndroidRuntime;
   using gba::core::AndroidRuntimeStatus;
@@ -325,6 +381,7 @@ int main() {
 
   test_hblank_scroll_rendering(false);
   test_hblank_scroll_rendering(true);
+  test_dma_crossing_visible_boundary();
   test_raster_presentation_lifecycle();
   std::cout << "android_runtime_test: PASS\n";
   return 0;

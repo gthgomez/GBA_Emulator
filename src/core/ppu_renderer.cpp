@@ -522,7 +522,8 @@ PpuRenderStats PpuRenderer::render_scanline(const MemoryBus& memory,
     const bool effects_allowed = (layer_mask & kWindowEffectsBit) != 0;
     const bool first_target =
         (control.bldcnt & static_cast<std::uint16_t>(1U << best.layer_bit)) != 0;
-    const bool second_target =
+    // The backdrop initializes both slots, but has no layer below it.
+    const bool second_target = best.layer_bit != kBackdropLayerBit &&
         (control.bldcnt & static_cast<std::uint16_t>(1U << (second.layer_bit + 8U))) != 0;
     const bool forced_obj_alpha = best.layer_bit == 4 && winner_is_semi_transparent;
     const bool do_alpha =

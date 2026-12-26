@@ -144,6 +144,9 @@ struct MemoryBusIoCallbacks {
   std::optional<std::uint32_t> (*read32)(void* context, std::uint32_t address) = nullptr;
   bool (*write16)(void* context, std::uint32_t address, std::uint16_t value) = nullptr;
   bool (*write32)(void* context, std::uint32_t address, std::uint32_t value) = nullptr;
+  // Registers with write-only latches cannot use a read-modify-write merge.
+  // Return false to use the ordinary halfword path for other registers.
+  bool (*write8)(void* context, std::uint32_t address, std::uint8_t value) = nullptr;
 };
 
 class MemoryBus {
@@ -292,6 +295,11 @@ class MemoryBus {
   [[nodiscard]] bool has_game_pak_rom() const;
   [[nodiscard]] std::size_t game_pak_rom_size() const;
   [[nodiscard]] std::vector<std::uint8_t> export_game_pak_rom() const;
+  // Compare the exact bytes without exporting two full cartridges on restore.
+  [[nodiscard]] bool same_game_pak_rom(const MemoryBus& other) const {
+    return has_game_pak_rom() &&
+           (game_pak_rom_ == other.game_pak_rom_ || rom_bytes() == other.rom_bytes());
+  }
   [[nodiscard]] std::optional<CartridgeHeader> game_pak_header() const;
   [[nodiscard]] static bool cartridge_complement_valid(const std::vector<std::uint8_t>& rom);
   [[nodiscard]] bool cartridge_header_complement_valid() const;
@@ -331,6 +339,10 @@ class MemoryBus {
   void register_ram_reset(std::uint32_t flags);
 
  private:
+  friend class RewindHistory;
+  friend class CoreSession;
+  [[nodiscard]] std::uint64_t compute_state_hash(bool include_rom) const;
+
   std::array<std::uint8_t, kEwramSize> ewram_;
   std::array<std::uint8_t, kIwramSize> iwram_;
   std::array<std::uint8_t, kPaletteSize> palette_;

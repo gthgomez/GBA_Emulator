@@ -14,6 +14,68 @@
 #include "test_helpers.hpp"
 
 namespace {
+void guest_psg_round_trip() {
+  using namespace gba::core;
+  auto source = std::make_unique<CoreSession>();
+  auto target = std::make_unique<CoreSession>();
+  auto& memory = source->memory();
+  expect(memory.write16(0x04000084, 0x0080) && memory.write16(0x04000080, 0x1177) &&
+             memory.write16(0x04000060, 0x002A) && memory.write16(0x04000062, 0xC382) &&
+             memory.write16(0x04000064, 0xC401),
+         "program guest square with sweep, length and envelope");
+  (void)source->apu().tick(12345);
+  const auto data = SaveStateCodec::encode(*source);
+  const auto decoded = SaveStateCodec::decode_into(*target, data);
+  expect(data.at(4) == 14 && decoded.version == SaveStateCodec::kVersion &&
+             decoded.status == SaveStateDecodeStatus::ok &&
+             source->state_hash() == target->state_hash(),
+         "guest PSG snapshot reproduces immediate machine hash");
+  expect(SaveStateCodec::encode(*target) == data, "PSG re-encoding is byte stable");
+
+  // Exercise both envelope and sweep clocks after a mid-period restore.
+  bool audible = false;
+  for (unsigned i = 0; i < 1800; ++i) {
+    (void)source->apu().tick(512);
+    (void)target->apu().tick(512);
+    auto a = source->apu().last_mixed_sample();
+    auto b = target->apu().last_mixed_sample();
+    audible |= a.left != 0 || a.right != 0;
+    expect(a.left == b.left && a.right == b.right, "PSG sample changes after restore");
+  }
+  expect(audible && source->state_hash() == target->state_hash(),
+         "guest sound is audible and deterministic after restore");
+
+  constexpr std::size_t psg_size = 1 + 16 * 2 + 4 * 2 + 4 * 4 + 4 + 2 + 1 + 2;
+  const auto prior = target->state_hash();
+  auto reject = [&](const auto& invalid) {
+    expect(SaveStateCodec::decode_into(*target, invalid).status != SaveStateDecodeStatus::ok &&
+               target->state_hash() == prior,
+           "invalid PSG snapshot must leave the session unchanged");
+  };
+  auto invalid = data;
+  invalid[4] = 13;
+  reject(invalid);
+  invalid = data;
+  invalid.back() = 2;
+  reject(invalid);
+  invalid = data;
+  invalid.at(data.size() - psg_size) = 0;
+  reject(invalid);
+  invalid = data;
+  invalid.at(data.size() - psg_size - 1) &= 0xBF;
+  reject(invalid);
+  invalid = data;
+  invalid.pop_back();
+  reject(invalid);
+  invalid = data;
+  invalid.push_back(0);
+  reject(invalid);
+  // A valid write-only frequency bit must still participate in the hash.
+  invalid = data;
+  invalid.at(data.size() - psg_size + 1 + 2 * 2) ^= 1;
+  reject(invalid);
+}
+
 void eeprom_dma_round_trip() {
   using namespace gba::core;
   constexpr std::uint32_t serial = 0x0DFFFF00, buffer = 0x02000100;
@@ -488,6 +550,7 @@ void interrupt_wait_snapshot_test() {
 }  // namespace
 
 int main() {
+  guest_psg_round_trip();
   eeprom_dma_round_trip();
   cartridge_clock_test();
   display_history_snapshot_test();
@@ -598,7 +661,7 @@ int main() {
   const gba::core::SaveStateDecodeResult decoded =
       SaveStateCodec::decode_into(*restored, encoded);
   expect(decoded.status == SaveStateDecodeStatus::ok, "save-state decodes");
-  expect(decoded.version == SaveStateCodec::kVersion, "save-state version reports");
+  expect(decoded.version == SaveStateCodec::kBaseVersion, "v13 retained without guest PSG data");
   expect(decoded.encoded_state_hash == snapshot_hash, "encoded hash echoes snapshot");
   expect(restored->state_hash() == snapshot_hash, "restored hash equals snapshot");
   expect(restored->memory().game_pak_rom_size() == rom.size(), "ROM bytes restore");

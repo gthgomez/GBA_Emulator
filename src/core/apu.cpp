@@ -16,15 +16,107 @@ constexpr std::uint16_t kFifoBReset = 0x8000;
 constexpr std::uint16_t kSoundCntHStoredMask =
     static_cast<std::uint16_t>(kSoundCntHMask & ~kFifoAReset & ~kFifoBReset);
 constexpr std::uint16_t kMasterEnable = 0x0080;
-// GBATEK SOUNDBIAS: bias level bits 0-9 plus PWM resolution bits 14-15 are
-// writable (0x43FF), not the previously stored 0xC3FF.
-constexpr std::uint16_t kSoundBiasMask = 0x43FF;
+// GBATEK 4000088h: bits 1-9 set the bias, bits 14-15 set PWM resolution.
+constexpr std::uint16_t kSoundBiasMask = 0xC3FE;
 // Provenance (UNVERIFIED-vs-hardware): the 128 amplitude ratio between PSG
 // full-scale and Direct Sound full-scale keeps legacy output levels stable;
 // exact hardware PWM scaling was never measured against a real unit.
 constexpr std::int32_t kDirectSoundHalfScale = 128;
 constexpr std::array<std::uint8_t, 4> kSquareDutyHighSamples{{1, 2, 4, 6}};
 constexpr std::int32_t kPsgScale = 128;
+
+// GBATEK 4000060h..400007Eh. Every group of four halfwords describes
+// one channel. Trigger bits are strobes and are never stored.
+constexpr std::array<std::uint16_t, 16> kPsgReadMask{
+    0x007F, 0xFFC0, 0x4000, 0, 0xFFC0, 0, 0x4000, 0,
+    0x00E0, 0xE000, 0x4000, 0, 0xFF00, 0, 0x40FF, 0};
+constexpr std::array<std::uint16_t, 16> kPsgStoredMask{
+    0x007F, 0xFFFF, 0x47FF, 0, 0xFFFF, 0, 0x47FF, 0,
+    0x00E0, 0xE0FF, 0x47FF, 0, 0xFF3F, 0, 0x40FF, 0};
+constexpr std::array<std::size_t, 4> kLengthRegister{1, 4, 9, 12};
+constexpr std::array<std::size_t, 4> kFrequencyRegister{2, 6, 10, 14};
+constexpr std::array<std::uint16_t, 4> kMaxLength{64, 64, 256, 64};
+
+// Edge spacing in CPU cycles, independent of the 32768 Hz output rate.
+// One square period has eight duty steps. Each wave step is one nibble.
+[[nodiscard]] constexpr std::uint32_t edge_period(std::size_t channel,
+                                                  std::uint16_t frequency) {
+  if (channel == 3) {
+    const auto divisor = frequency & 7U;
+    return (divisor == 0 ? 32U : divisor * 64U) << ((frequency >> 4U) & 15U);
+  }
+  return (2048U - (frequency & 0x07FFU)) * (channel == 2 ? 8U : 16U);
+}
+
+[[nodiscard]] bool psg_output_enabled(const Apu::PsgState& psg, std::size_t channel) {
+  return channel == 2 ? (psg.registers[8] & 0x80U) != 0
+                      : (psg.registers[kLengthRegister[channel]] & 0xF800U) != 0;
+}
+
+[[nodiscard]] constexpr std::uint8_t wave_shift(std::uint16_t control) {
+  return (control & 0x8000U) ? 1 : (control >> 13U) & 3U;
+}
+
+// Direct configuration replaces only the selected guest oscillator. Keep
+// other channels' phase, timers and register latches intact.
+void release_guest_channel(Apu::PsgState& psg, std::size_t ch) {
+  if (!psg.controls(ch)) return;
+  psg.programmed &= static_cast<std::uint8_t>(~(1U << ch));
+  std::fill_n(psg.registers.begin() + 4 * ch, 4, 0);
+  psg.length[ch] = 0;
+  psg.cycles_until_edge[ch] = 0;
+  psg.envelope_delay[ch] = 0;
+  if (ch == 0) {
+    psg.sweep_shadow = 0;
+    psg.sweep_delay = 0;
+    psg.sweep_enabled = false;
+    psg.sweep_negated = false;
+  }
+}
+
+[[nodiscard]] bool valid_psg_state(const Apu::State& state) {
+  const auto& psg = state.psg;
+  if (psg.programmed > 0x0F || (psg.active() && !(state.soundcnt_x_status & kMasterEnable)) ||
+      psg.sweep_shadow > 2047 || psg.sweep_delay > 8 ||
+      (psg.sweep_enabled && psg.sweep_delay == 0) ||
+      (!psg.controls(0) && (psg.sweep_shadow || psg.sweep_delay ||
+                            psg.sweep_enabled || psg.sweep_negated))) {
+    return false;
+  }
+  for (std::size_t i = 0; i < psg.registers.size(); ++i) {
+    const auto allowed = psg.controls(i / 4) ? kPsgStoredMask[i] : 0;
+    if (psg.registers[i] & ~allowed) return false;
+  }
+  for (std::size_t ch = 0; ch < 4; ++ch) {
+    if (!psg.controls(ch)) {
+      if (psg.length[ch] || psg.cycles_until_edge[ch] || psg.envelope_delay[ch]) return false;
+      continue;
+    }
+    const auto enabled = ch < 2 ? state.square_channels[ch].enabled :
+                         ch == 2 ? state.wave_channel.enabled : state.noise_channel.enabled;
+    // Rewriting frequency does not restart a running divider. Its old
+    // countdown may exceed the new period, but never the hardware maximum.
+    const auto longest = edge_period(ch, ch == 3 ? 0xF7 : 0);
+    if (psg.length[ch] > kMaxLength[ch] || psg.cycles_until_edge[ch] > longest ||
+        psg.envelope_delay[ch] > (ch == 2 ? 0 : 7) ||
+        (enabled && (!psg_output_enabled(psg, ch) || !psg.cycles_until_edge[ch] ||
+                     (!psg.length[ch] && (psg.registers[kFrequencyRegister[ch]] & 0x4000U))))) {
+      return false;
+    }
+    if (ch < 2 && (state.square_channels[ch].period_samples != 8 ||
+                   state.square_channels[ch].volume > 15 ||
+                   state.square_channels[ch].duty !=
+                       ((psg.registers[kLengthRegister[ch]] >> 6U) & 3U))) return false;
+    if (ch == 2 && (state.wave_channel.volume_shift != wave_shift(psg.registers[9]) ||
+                    state.wave_channel.period_samples !=
+                       ((psg.registers[8] & 0x20U) ? 64 : 32) ||
+                    state.wave_bank_select != ((psg.registers[8] & 0x40U) != 0))) return false;
+    if (ch == 3 && (state.noise_channel.period_samples != 1 ||
+                    state.noise_channel.volume > 15 || state.noise_channel.lfsr > 0x7FFF ||
+                    state.noise_channel.narrow_lfsr != ((psg.registers[14] & 8U) != 0))) return false;
+  }
+  return true;
+}
 
 [[nodiscard]] constexpr std::size_t fifo_index(DirectSoundChannel channel) {
   return static_cast<std::size_t>(channel);
@@ -48,6 +140,14 @@ constexpr std::int32_t kPsgScale = 128;
                  static_cast<std::int32_t>(std::numeric_limits<std::int16_t>::max())));
 }
 
+void clock_noise(std::uint16_t& lfsr, bool narrow) {
+  const std::uint16_t bit = (lfsr ^ (lfsr >> 1U)) & 1U;
+  lfsr = static_cast<std::uint16_t>((lfsr >> 1U) | (bit << 14U));
+  if (narrow) {
+    lfsr = static_cast<std::uint16_t>((lfsr & ~(1U << 6U)) | (bit << 6U));
+  }
+}
+
 }  // namespace
 
 Apu::Apu() {
@@ -55,6 +155,7 @@ Apu::Apu() {
 }
 
 void Apu::reset() {
+  psg_ = {};
   soundcnt_l_ = 0;
   soundcnt_h_ = 0;
   soundcnt_x_status_ = 0;
@@ -93,9 +194,8 @@ void Apu::write_soundcnt_l(std::uint16_t value) {
 }
 
 void Apu::write_soundcnt_h(std::uint16_t value) {
-  if (!master_enabled()) {
-    return;
-  }
+  // GBATEK 4000084h: the master switch gates PSG registers through
+  // 4000081h. SOUNDCNT_H and SOUNDBIAS remain readable and writable.
   if ((value & kFifoAReset) != 0) {
     clear_fifo(DirectSoundChannel::a);
   }
@@ -115,14 +215,132 @@ void Apu::write_soundcnt_x(std::uint16_t value) {
 }
 
 void Apu::write_soundbias(std::uint16_t value) {
-  if (!master_enabled()) {
+  soundbias_ = static_cast<std::uint16_t>(value & kSoundBiasMask);
+}
+
+std::uint16_t Apu::read_psg(std::size_t index) const {
+  return psg_.registers.at(index) & kPsgReadMask.at(index);
+}
+
+void Apu::write_psg(std::size_t index, std::uint16_t value, std::uint16_t lanes) {
+  if (!master_enabled() || !(kPsgStoredMask.at(index) & lanes)) return;
+  const auto channel = index / 4;
+  if (!psg_.controls(channel)) {
+    // Guest clocks count duty steps / wave nibbles, while the direct
+    // configure_* functions drive the existing sample-based test harness.
+    psg_.programmed |= static_cast<std::uint8_t>(1U << channel);
+    if (channel < 2) square_channels_[channel] = {false, 0, 0, 8, 0};
+    if (channel == 2) {
+      wave_channel_ = {false, 0, 32, 0};
+      psg_.registers[8] = wave_bank_select_ ? 0x40 : 0;
+    }
+    if (channel == 3) noise_channel_ = {false, 0, 1, 0, 0x7FFF, false};
+  }
+  auto& reg = psg_.registers[index];
+  const auto old = reg;
+  reg = static_cast<std::uint16_t>(((old & ~lanes) | (value & lanes)) & kPsgStoredMask[index]);
+  if (index == 0 && psg_.sweep_negated && (old & 8U) && !(reg & 8U)) {
+    square_channels_[0].enabled = false;
+  }
+  if (index == kLengthRegister[channel]) {
+    if (lanes & 0xFFU) {
+      const auto limit = kMaxLength[channel];
+      psg_.length[channel] = static_cast<std::uint16_t>(limit - (reg & (limit - 1U)));
+    }
+    if (channel < 2) square_channels_[channel].duty = (reg >> 6U) & 3U;
+    if (channel == 2) wave_channel_.volume_shift = wave_shift(reg);
+  }
+  if (index == 8) {
+    wave_bank_select_ = (reg & 0x40U) != 0;
+    wave_channel_.period_samples = (reg & 0x20U) ? 64 : 32;
+    wave_channel_.phase %= wave_channel_.period_samples;
+  }
+  if (index == 14) noise_channel_.narrow_lfsr = (reg & 8U) != 0;
+  if (!psg_output_enabled(psg_, channel)) {
+    disable_psg_channel(static_cast<std::uint8_t>(channel));
+  } else if (index == kFrequencyRegister[channel] && (value & lanes & 0x8000U)) {
+    trigger_psg(channel);
+  }
+}
+
+void Apu::trigger_psg(std::size_t channel) {
+  const auto frequency = psg_.registers[kFrequencyRegister[channel]];
+  psg_.cycles_until_edge[channel] = edge_period(channel, frequency);
+  if (!psg_.length[channel]) psg_.length[channel] = kMaxLength[channel];
+  if (channel == 2) {
+    wave_channel_.enabled = true;
+    wave_channel_.phase = 0;
     return;
   }
-  soundbias_ = static_cast<std::uint16_t>(value & kSoundBiasMask);
+  const auto envelope = psg_.registers[kLengthRegister[channel]] >> 8U;
+  psg_.envelope_delay[channel] = envelope & 7U;
+  if (channel == 3) {
+    noise_channel_.enabled = true;
+    noise_channel_.volume = static_cast<std::uint8_t>(envelope >> 4U);
+    noise_channel_.lfsr = 0x7FFF;
+    return;
+  }
+  auto& square = square_channels_[channel];
+  square.enabled = true;
+  square.volume = static_cast<std::uint8_t>(envelope >> 4U);
+  if (channel == 0) {
+    const auto sweep = psg_.registers[0];
+    psg_.sweep_shadow = frequency & 0x07FFU;
+    psg_.sweep_delay = (sweep >> 4U) ? (sweep >> 4U) : 8;
+    psg_.sweep_enabled = (sweep & 0x77U) != 0;
+    psg_.sweep_negated = false;
+    if (sweep & 7U) sweep_frequency(false);
+  }
+}
+
+void Apu::sweep_frequency(bool update) {
+  const auto sweep = psg_.registers[0];
+  const auto shift = sweep & 7U;
+  const auto delta = psg_.sweep_shadow >> shift;
+  const bool subtract = (sweep & 8U) != 0;
+  psg_.sweep_negated |= subtract;
+  const auto next = psg_.sweep_shadow + (subtract ? -delta : delta);
+  if (next > 2047) {
+    square_channels_[0].enabled = false;
+  } else if (update && shift != 0) {
+    psg_.sweep_shadow = static_cast<std::uint16_t>(next);
+    psg_.registers[2] = static_cast<std::uint16_t>((psg_.registers[2] & 0x4000U) | next);
+    sweep_frequency(false);  // A second overflow check follows a successful write.
+  }
+}
+
+void Apu::clock_psg_frame(const ApuFrameStep& step) {
+  for (std::uint8_t ch = 0; ch < 4; ++ch) {
+    if (!psg_.controls(ch)) continue;
+    auto& length = psg_.length[ch];
+    if (step.length_clock && (psg_.registers[kFrequencyRegister[ch]] & 0x4000U) &&
+        length && --length == 0) {
+      disable_psg_channel(ch);
+    }
+    if (!psg_channel_enabled(ch)) continue;
+    if (ch == 0 && step.sweep_clock && psg_.sweep_enabled && --psg_.sweep_delay == 0) {
+      const auto pace = psg_.registers[0] >> 4U;
+      psg_.sweep_delay = pace ? pace : 8;
+      if (pace) sweep_frequency(true);
+    }
+    auto& delay = psg_.envelope_delay[ch];
+    if (ch != 2 && step.envelope_clock && delay && --delay == 0) {
+      const auto envelope = psg_.registers[kLengthRegister[ch]] >> 8U;
+      auto& volume = ch == 3 ? noise_channel_.volume : square_channels_[ch].volume;
+      const auto next = volume + ((envelope & 8U) ? 1 : -1);
+      if ((envelope & 7U) && next >= 0 && next <= 15) {
+        volume = static_cast<std::uint8_t>(next);
+        delay = envelope & 7U;
+      }
+    }
+  }
 }
 
 void Apu::set_wave_bank_select(bool playing_bank) {
   wave_bank_select_ = playing_bank;
+  if (psg_.controls(2)) {
+    write_psg(8, playing_bank ? 0x40 : 0, 0x40);
+  }
 }
 
 // Policy: FIFO and wave-RAM writes bypass the NR52 master-enable gate. The
@@ -147,6 +365,7 @@ void Apu::configure_square_channel(std::uint8_t channel, std::uint8_t duty,
   if (!master_enabled() || channel >= square_channels_.size()) {
     return;
   }
+  release_guest_channel(psg_, channel);
   square_channels_.at(channel) = {true,
                                   static_cast<std::uint8_t>(duty & 0x3U),
                                   static_cast<std::uint8_t>(std::min<std::uint8_t>(volume, 15U)),
@@ -159,6 +378,7 @@ void Apu::configure_wave_channel(std::uint8_t volume_shift,
   if (!master_enabled()) {
     return;
   }
+  release_guest_channel(psg_, 2);
   wave_channel_ = {true,
                    static_cast<std::uint8_t>(std::min<std::uint8_t>(volume_shift, 4U)),
                    static_cast<std::uint16_t>(std::max<std::uint16_t>(1U, period_samples)),
@@ -170,6 +390,7 @@ void Apu::configure_noise_channel(std::uint8_t volume, std::uint16_t period_samp
   if (!master_enabled()) {
     return;
   }
+  release_guest_channel(psg_, 3);
   noise_channel_ = {true,
                     static_cast<std::uint8_t>(std::min<std::uint8_t>(volume, 15U)),
                     static_cast<std::uint16_t>(std::max<std::uint16_t>(1U, period_samples)),
@@ -192,26 +413,60 @@ void Apu::disable_psg_channel(std::uint8_t channel) {
   }
 }
 
+void Apu::advance_psg_cycles(std::uint32_t cycles) {
+  for (std::uint8_t ch = 0; ch < 4; ++ch) {
+    if (!psg_.controls(ch) || !psg_channel_enabled(ch)) continue;
+    auto& left = psg_.cycles_until_edge[ch];
+    if (cycles < left) {
+      left -= cycles;
+      continue;
+    }
+    const auto period = edge_period(ch, psg_.registers[kFrequencyRegister[ch]]);
+    const auto after_edge = cycles - left;
+    const auto steps = 1U + after_edge / period;
+    left = period - after_edge % period;
+    if (ch < 2) {
+      auto& square = square_channels_[ch];
+      square.phase = (square.phase + steps) & 7U;
+    } else if (ch == 2) {
+      wave_channel_.phase = static_cast<std::uint16_t>(
+          (wave_channel_.phase + steps) % wave_channel_.period_samples);
+    } else {
+      for (std::uint32_t i = 0; i < steps; ++i) {
+        clock_noise(noise_channel_.lfsr, noise_channel_.narrow_lfsr);
+      }
+    }
+  }
+}
+
 std::optional<ApuFrameStep> Apu::tick(std::uint32_t cpu_cycles) {
   if (!master_enabled()) {
     return std::nullopt;
   }
 
-  frame_cycle_remainder_ += cpu_cycles;
-  audio_cycle_remainder_ += cpu_cycles;
+  // Split batches at sample and sequencer boundaries so length, sweep and
+  // envelope changes never affect PCM from earlier in the same batch.
   std::optional<ApuFrameStep> last_step;
-  while (frame_cycle_remainder_ >= kCpuCyclesPerFrameSequencerStep) {
-    frame_cycle_remainder_ -= kCpuCyclesPerFrameSequencerStep;
-    frame_step_ = static_cast<std::uint8_t>((frame_step_ + 1U) % kFrameSequencerSteps);
-    ++frame_step_count_;
-    last_step = ApuFrameStep{frame_step_, frame_length_clock(frame_step_),
-                             frame_sweep_clock(frame_step_),
-                             frame_envelope_clock(frame_step_)};
-  }
-
-  while (audio_cycle_remainder_ >= kCpuCyclesPerAudioSample) {
-    audio_cycle_remainder_ -= kCpuCyclesPerAudioSample;
-    generate_audio_sample();
+  while (cpu_cycles) {
+    const auto elapsed = std::min({cpu_cycles, kCpuCyclesPerAudioSample - audio_cycle_remainder_,
+                                   kCpuCyclesPerFrameSequencerStep - frame_cycle_remainder_});
+    if (psg_.active()) advance_psg_cycles(elapsed);
+    cpu_cycles -= elapsed;
+    frame_cycle_remainder_ += elapsed;
+    audio_cycle_remainder_ += elapsed;
+    if (frame_cycle_remainder_ == kCpuCyclesPerFrameSequencerStep) {
+      frame_cycle_remainder_ = 0;
+      frame_step_ = static_cast<std::uint8_t>((frame_step_ + 1U) % kFrameSequencerSteps);
+      ++frame_step_count_;
+      last_step = ApuFrameStep{frame_step_, frame_length_clock(frame_step_),
+                               frame_sweep_clock(frame_step_),
+                               frame_envelope_clock(frame_step_)};
+      if (psg_.active()) clock_psg_frame(*last_step);
+    }
+    if (audio_cycle_remainder_ == kCpuCyclesPerAudioSample) {
+      audio_cycle_remainder_ = 0;
+      generate_audio_sample();
+    }
   }
 
   return last_step;
@@ -255,6 +510,7 @@ void Apu::clear_audio_buffer() {
 
 Apu::State Apu::save_state() const {
   State state;
+  state.psg = psg_;
   state.soundcnt_l = soundcnt_l_;
   state.soundcnt_h = soundcnt_h_;
   state.soundcnt_x_status = soundcnt_x_status_;
@@ -301,6 +557,23 @@ Apu::State Apu::save_state() const {
 }
 
 bool Apu::load_state(const State& state) {
+  // Check before mutating live state. Invalid periods and phases can make
+  // the mixer divide by zero or read outside the selected wave bank.
+  const auto valid_cursor = [](const auto& channel) {
+    return channel.phase < channel.period_samples;
+  };
+  for (const auto& square : state.square_channels) {
+    if (!valid_cursor(square) || square.duty >= kSquareDutyHighSamples.size()) {
+      return false;
+    }
+  }
+  if (!valid_cursor(state.wave_channel) || state.wave_channel.volume_shift > 4U ||
+      !valid_cursor(state.noise_channel) || !valid_psg_state(state) ||
+      state.audio_cycle_remainder >= kCpuCyclesPerAudioSample ||
+      state.frame_cycle_remainder >= kCpuCyclesPerFrameSequencerStep ||
+      state.frame_step >= kFrameSequencerSteps) {
+    return false;
+  }
   for (const FifoState& fifo_state : state.fifos) {
     if (fifo_state.head >= kFifoCapacity || fifo_state.size > kFifoCapacity ||
         fifo_state.size > fifo_state.samples.size()) {
@@ -312,6 +585,7 @@ bool Apu::load_state(const State& state) {
     return false;
   }
 
+  psg_ = state.psg;
   soundcnt_l_ = state.soundcnt_l;
   soundcnt_h_ = state.soundcnt_h;
   soundcnt_x_status_ = state.soundcnt_x_status;
@@ -384,7 +658,8 @@ std::uint16_t Apu::soundcnt_x() const {
 }
 
 std::uint16_t Apu::soundbias() const {
-  return soundbias_;
+  // Older snapshots could store bit 0. Keep their hash intact on restore.
+  return static_cast<std::uint16_t>(soundbias_ & kSoundBiasMask);
 }
 
 std::uint16_t Apu::wave_ram(std::size_t index) const {
@@ -455,7 +730,7 @@ bool Apu::direct_sound_uses_timer(DirectSoundChannel channel, std::uint8_t timer
 bool Apu::direct_sound_enabled(DirectSoundChannel channel) const {
   const std::uint16_t enable_mask =
       channel == DirectSoundChannel::a ? 0x0300U : 0x3000U;
-  return (soundcnt_h_ & enable_mask) != 0;
+  return master_enabled() && (soundcnt_h_ & enable_mask) != 0;
 }
 
 bool Apu::psg_channel_enabled(std::uint8_t channel) const {
@@ -532,6 +807,17 @@ std::uint64_t Apu::state_hash_impl(bool legacy_wave_words) const {
   hasher.add_u8(frame_step_);
   hasher.add_u16(static_cast<std::uint16_t>(last_mixed_sample_.left));
   hasher.add_u16(static_cast<std::uint16_t>(last_mixed_sample_.right));
+  if (psg_.active()) {
+    hasher.add_u8(psg_.programmed);
+    for (const auto value : psg_.registers) hasher.add_u16(value);
+    for (const auto value : psg_.length) hasher.add_u16(value);
+    for (const auto value : psg_.cycles_until_edge) hasher.add_u32(value);
+    for (const auto value : psg_.envelope_delay) hasher.add_u8(value);
+    hasher.add_u16(psg_.sweep_shadow);
+    hasher.add_u8(psg_.sweep_delay);
+    hasher.add_bool(psg_.sweep_enabled);
+    hasher.add_bool(psg_.sweep_negated);
+  }
   return hasher.value();
 }
 
@@ -641,22 +927,35 @@ std::array<std::int32_t, 4> Apu::psg_channel_outputs() const {
   }
 
   if (wave_channel_.enabled && wave_channel_.volume_shift != 0) {
-    const std::uint8_t sample_index =
-        static_cast<std::uint8_t>((wave_channel_.phase * 32U) / wave_channel_.period_samples);
+    const auto cursor = psg_.controls(2) ? wave_channel_.phase :
+                        (wave_channel_.phase * 32U) / wave_channel_.period_samples;
+    const auto sample_index = cursor % 32U;
+    const auto bank = static_cast<unsigned>(wave_bank_select_) ^ (cursor / 32U);
     const std::array<std::uint16_t, kWaveRamHalfwords>& playing_bank =
-        wave_ram_banks_.at(wave_bank_select_ ? 1U : 0U);
+        wave_ram_banks_.at(bank);
     const std::uint16_t packed = playing_bank.at(sample_index / 4U);
-    const std::uint8_t nibble_shift =
-        static_cast<std::uint8_t>((3U - (sample_index % 4U)) * 4U);
-    const std::int32_t sample =
-        static_cast<std::int32_t>((packed >> nibble_shift) & 0x0FU) - 8;
+    // GBATEK WAVE_RAM: high nibble first inside each little-endian byte.
+    constexpr std::array<unsigned, 4> kNibbleShift{4, 0, 12, 8};
+    const auto nibble_shift = kNibbleShift[sample_index % 4U];
+    const auto digit = static_cast<std::int32_t>((packed >> nibble_shift) & 0x0FU);
+    // The GBA inverts the wave channel relative to pulse/noise.
+    const auto sample = psg_.controls(2) ? 15 - 2 * digit : digit - 8;
     outputs.at(2) = (sample * kPsgScale) >> (wave_channel_.volume_shift - 1U);
+    if (psg_.registers[9] & 0x8000U) outputs[2] = outputs[2] * 3 / 4;
   }
 
   if (noise_channel_.enabled && noise_channel_.volume != 0) {
     const bool high = (noise_channel_.lfsr & 0x1U) == 0;
     outputs.at(3) =
         (high ? 1 : -1) * static_cast<std::int32_t>(noise_channel_.volume) * kPsgScale;
+  }
+  if (psg_.active()) {
+    // Each PSG channel spans about one quarter of the Direct Sound range
+    // at full volume. SOUNDCNT_H selects 25%, 50% or 100% of that.
+    const auto level = std::min(2U, soundcnt_h_ & 3U);
+    for (std::size_t ch = 0; ch < outputs.size(); ++ch) {
+      if (psg_.controls(ch)) outputs[ch] /= 1 << (3U - level);
+    }
   }
   return outputs;
 }
@@ -681,36 +980,32 @@ void Apu::generate_audio_sample() {
 }
 
 void Apu::advance_psg_generators() {
-  for (SquareChannel& square : square_channels_) {
-    if (!square.enabled) {
+  // Preserve the sample-period API and pre-v14 snapshots. The guest
+  // channels already advanced in CPU cycles above.
+  for (std::size_t ch = 0; ch < square_channels_.size(); ++ch) {
+    auto& square = square_channels_[ch];
+    if (!square.enabled || psg_.controls(ch)) {
       continue;
     }
     square.phase = static_cast<std::uint16_t>((square.phase + 1U) % square.period_samples);
   }
-  if (wave_channel_.enabled) {
+  if (wave_channel_.enabled && !psg_.controls(2)) {
     wave_channel_.phase =
         static_cast<std::uint16_t>((wave_channel_.phase + 1U) % wave_channel_.period_samples);
   }
-  if (noise_channel_.enabled) {
+  if (noise_channel_.enabled && !psg_.controls(3)) {
     noise_channel_.phase =
         static_cast<std::uint16_t>((noise_channel_.phase + 1U) % noise_channel_.period_samples);
     if (noise_channel_.phase == 0) {
-      const std::uint16_t bit =
-          static_cast<std::uint16_t>((noise_channel_.lfsr ^ (noise_channel_.lfsr >> 1U)) & 0x1U);
-      noise_channel_.lfsr = static_cast<std::uint16_t>((noise_channel_.lfsr >> 1U) | (bit << 14U));
-      if (noise_channel_.narrow_lfsr) {
-        noise_channel_.lfsr =
-            static_cast<std::uint16_t>((noise_channel_.lfsr & ~(1U << 6U)) | (bit << 6U));
-      }
+      clock_noise(noise_channel_.lfsr, noise_channel_.narrow_lfsr);
     }
   }
 }
 
-// Hardware preserves wave RAM across NR52 master-disable; only registers,
-// FIFOs, counters, and channel state reset here.
+// NR52 master-disable preserves wave RAM, SOUNDCNT_H and SOUNDBIAS.
 void Apu::clear_sound_circuit() {
+  psg_ = {};
   soundcnt_l_ = 0;
-  soundcnt_h_ = 0;
   soundcnt_x_status_ = 0;
   frame_step_count_ = 0;
   audio_sample_count_ = 0;

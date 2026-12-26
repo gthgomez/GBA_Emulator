@@ -143,7 +143,10 @@ constexpr std::array<std::uint8_t, 16> kHleBiosVectorBytes{
 
 [[nodiscard]] bool contains_ascii_marker(const std::vector<std::uint8_t>& data,
                                          std::string_view marker) {
-  return std::search(data.begin(), data.end(), marker.begin(), marker.end()) != data.end();
+  // A binary view also searches past embedded NULs, without allocating a copy.
+  if (data.empty()) return false;
+  const std::string_view bytes(reinterpret_cast<const char*>(data.data()), data.size());
+  return bytes.find(marker) != std::string_view::npos;
 }
 
 }  // namespace
@@ -622,7 +625,8 @@ std::optional<GamePakSaveType> MemoryBus::detect_game_pak_save_type() const {
     return std::nullopt;
   }
 
-  const bool has_sram = contains_ascii_marker(rom_bytes(), "SRAM_V");
+  const bool has_sram = contains_ascii_marker(rom_bytes(), "SRAM_V") ||
+                        contains_ascii_marker(rom_bytes(), "SRAM_F_V");
   const bool has_flash128 = contains_ascii_marker(rom_bytes(), "FLASH1M_V");
   const bool has_flash64 = contains_ascii_marker(rom_bytes(), "FLASH512_V") ||
                            contains_ascii_marker(rom_bytes(), "FLASH_V");
@@ -807,13 +811,17 @@ std::optional<std::uint32_t> MemoryBus::open_bus_latch() const {
 }
 
 std::uint64_t MemoryBus::state_hash() const {
+  return compute_state_hash(true);
+}
+
+std::uint64_t MemoryBus::compute_state_hash(bool include_rom) const {
   StateHasher hasher;
   hasher.add_bytes(ewram_);
   hasher.add_bytes(iwram_);
   hasher.add_bytes(palette_);
   hasher.add_bytes(vram_);
   hasher.add_bytes(oam_);
-  hasher.add_bytes(rom_bytes());
+  if (include_rom) hasher.add_bytes(rom_bytes());
   hasher.add_u8(static_cast<std::uint8_t>(game_pak_save_type_));
   hasher.add_u8(static_cast<std::uint8_t>(flash_command_state_));
   hasher.add_u8(flash_id_mode_ ? 1U : 0U);
@@ -950,6 +958,10 @@ bool MemoryBus::write8(std::uint32_t address, std::uint8_t value) {
     return has_game_pak_rom();
   }
   if (info.region == Region::io && io_callbacks_.write16 != nullptr) {
+    if (io_callbacks_.write8 != nullptr &&
+        io_callbacks_.write8(io_callbacks_.context, address, value)) {
+      return true;
+    }
     // Byte stores to IO must preserve the sibling byte of the addressed
     // halfword register. Read the current halfword back through the IO
     // facade and merge the stored value into the addressed lane (low byte

@@ -53,10 +53,13 @@ struct SaveStateDecodeResult {
 //   11 : adds optional cartridge RTC and in-flight serial data after display history.
 //   12 : preserves EEPROM read selection and remaining program time.
 //   13 : retains pending text enables and fetched tile indices.
+//   14 : appends guest PSG register latches, timers, envelopes and sweep.
+//        Machines without guest PSG state keep the v13 format byte-for-byte.
 class SaveStateCodec {
  public:
   static constexpr std::uint32_t kMagic = 0x53534247;  // GBSS, little-endian.
-  static constexpr std::uint32_t kVersion = 13;
+  static constexpr std::uint32_t kBaseVersion = 13;
+  static constexpr std::uint32_t kVersion = 14;
 
   [[nodiscard]] static std::vector<std::uint8_t> encode(const CoreSession& session);
   [[nodiscard]] static SaveStateDecodeResult decode_into(

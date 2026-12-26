@@ -1,4 +1,5 @@
 #include "gba/core/core_session.hpp"
+#include "gba/core/rewind_history.hpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -34,6 +35,44 @@ int main() {
   constexpr std::uint16_t kThumbSwiHalt = 0xDF02U;
   constexpr std::uint16_t kHblankIrqBit =
       static_cast<std::uint16_t>(1U << static_cast<std::uint8_t>(InterruptSource::hblank));
+
+  for (const std::size_t size : {16U << 20, (16U << 20) + 2U, 32U << 20}) {
+    auto live = std::make_unique<CoreSession>();
+    gba::core::RewindHistory history;
+    std::vector<std::uint8_t> image(size);
+    image.back() = 0xA5;
+    expect(!history.capture(*live), "cannot rewind without a cartridge");
+    expect(live->memory().load_game_pak_rom(image) &&
+               live->memory().configure_game_pak_save(GamePakSaveType::flash128k),
+           "load large cartridge with 128 KiB Flash");
+    expect(live->memory().read8(kProgramBase + size - 1) == 0xA5,
+           "last cartridge byte is visible");
+    for (unsigned i = 0; i < 15; ++i) {
+      expect(live->set_input_mask(i) && history.capture(*live), "capture gameplay input");
+      expect(history.count() <= 12 && history.bytes() <= 8U * 1024U * 1024U,
+             "history remains bounded");
+    }
+    const auto target = live->state_hash();
+    expect(history.count() == 12 && !history.restore(*live, 13) &&
+               !history.restore(*live, 0), "reject invalid point indices");
+    expect(live->set_input_mask(24) && history.capture(*live) &&
+               history.restore(*live, 2) && history.count() == 10 &&
+               live->state_hash() == target, "restore exact state and discard future");
+    expect(live->set_input_mask(42) && history.capture(*live) &&
+               live->set_input_mask(0) && history.restore(*live, 1) &&
+               live->keypad().pressed_mask() == 42, "input on new branch");
+    expect(live->memory().configure_game_pak_save(GamePakSaveType::sram32k) &&
+               !history.restore(*live, 1), "reject changed protocol");
+    image.back() ^= 1;
+    expect(live->memory().load_game_pak_rom(image) &&
+               live->memory().configure_game_pak_save(GamePakSaveType::flash128k) &&
+               !history.restore(*live, 1) && history.count() == 10 &&
+               live->memory().read8(kProgramBase + size - 1) == 0xA4,
+           "reject different cartridge without mutation");
+    expect(history.capture(*live) && history.count() == 1, "drop stale cartridge history");
+    history.clear();
+    expect(!history.count() && !history.bytes(), "release retained storage");
+  }
 
   CoreSession session;
   expect(session.state_hash() == session.state_hash(), "state hash is stable");
@@ -695,6 +734,46 @@ int main() {
   expect(cpufastset_bios_hle->memory().read32(0x02000000U).value_or(0) == 0x5AA5C33CU,
          "SWI-HLE CpuFastSet BIOS source guard leaves the destination untouched");
 
+  // Keep the low 28 bits identical. An unmapped source must not alias a
+  // real cartridge address, and a real source must still transfer exactly.
+  for (const auto service : {0x0BU, 0x0CU}) {
+    for (const auto mode : {0U, 1U << 24U, 1U << 26U, (1U << 26U) | (1U << 24U)}) {
+      auto machine = std::make_unique<CoreSession>();
+      machine->bios().set_mode(BiosExecutionMode::hle);
+      std::vector<std::uint8_t> rom(256);
+      rom[0] = rom[2] = static_cast<std::uint8_t>(service);
+      rom[1] = rom[3] = 0xDF;
+      constexpr std::uint32_t dest = 0x02000100U;
+      auto& bus = machine->memory();
+      for (unsigned i = 0; i < 32; ++i) {
+        rom[0x40 + i] = static_cast<std::uint8_t>(i + 1);
+        expect(bus.write8(dest + i, 0xA5), "seed copy destination");
+      }
+      expect(bus.write8(dest - 1, 0xCC) && bus.write8(dest + 32, 0xDD), "seed copy edges");
+      expect(bus.load_game_pak_rom(rom) && !bus.read32(0x18000040U), "unmapped source stays unmapped");
+      auto& cpu = machine->cpu();
+      expect(cpu.set_cpsr(0x30), "enter Thumb mode for high-source copy");
+      cpu.set_register(Arm7tdmi::kPc, kProgramBase);
+      const unsigned width = service == 0x0CU || (mode & (1U << 26U)) ? 4U : 2U;
+      for (const auto src : {0x18000040U, 0x08000040U}) {
+        cpu.set_register(0, src);
+        cpu.set_register(1, dest);
+        cpu.set_register(2, mode | (32 / width));
+        const auto before = cpu.register_value(Arm7tdmi::kPc);
+        const auto result = machine->step();
+        expect(result.step && result.step->cpu_step.status == ExecuteStatus::executed &&
+                   cpu.register_value(Arm7tdmi::kPc) == before + 2,
+               "copy service returns and advances past the SWI");
+        for (unsigned i = 0; i < 32; ++i) {
+          const auto donor = (mode & (1U << 24U)) ? i % width : i;
+          expect(bus.read8(dest + i) == (src == 0x18000040U ? 0xA5U : donor + 1),
+                 "only a mapped donor changes destination bytes");
+        }
+        expect(bus.read8(dest - 1) == 0xCC && bus.read8(dest + 32) == 0xDD, "copy edges intact");
+      }
+    }
+  }
+
   auto lz77_literal_hle = std::make_unique<CoreSession>();
   lz77_literal_hle->bios().set_mode(BiosExecutionMode::hle);
   std::vector<std::uint8_t> lz77_literal_rom(256);
@@ -784,6 +863,24 @@ int main() {
          "session facade mask reaches the owned keypad");
   expect(!keypad_irq_session->set_input_mask(0xFC00),
          "session facade rejects impossible button masks");
+
+  // Frequency and length are write-only. A byte store to the adjacent lane
+  // must neither erase the low frequency latch nor reload the length counter.
+  auto tones = std::make_unique<CoreSession>();
+  auto& bus = tones->memory();
+  expect(bus.write8(0x04000084, 0x80) && bus.write8(0x04000068, 0xBE) &&
+             bus.write8(0x04000069, 0xC0) && bus.write8(0x0400006C, 0x65) &&
+             bus.write8(0x0400006D, 0xC7),
+         "program channel 2 through individual CPU byte stores");
+  auto& apu = tones->apu();
+  expect(bus.read16(0x04000068) == 0xC080 && bus.read16(0x0400006C) == 0x4000 &&
+             apu.save_state().psg.cycles_until_edge[1] == 16U * (2048 - 0x765),
+         "read masks hide the low frequency byte without losing the divider");
+  (void)apu.tick(65536);
+  expect(bus.write8(0x04000069, 0xE0) && apu.save_state().psg.length[1] == 1,
+         "envelope byte preserves the running length");
+  (void)apu.tick(65536);
+  expect(!apu.psg_channel_enabled(1), "channel expires on its second length clock");
 
   std::cout << "core_session_test: PASS\n";
   return 0;

@@ -556,6 +556,18 @@ int main() {
          "cartridge save-type detector maps SRAM marker conservatively");
   expect(!bus.has_game_pak_save(),
          "cartridge save-type detection does not mutate configured save backing");
+  auto fram_rom = tiny_rom;
+  put_marker(fram_rom, 0xC0, "SRAM_F_V103");
+  expect(bus.load_game_pak_rom(fram_rom) &&
+             bus.detect_game_pak_save_type() == GamePakSaveType::sram32k,
+         "FRAM variant uses the same 32 KiB save protocol as SRAM");
+  put_marker(fram_rom, 0xD0, "SRAM_V113");
+  expect(bus.load_game_pak_rom(fram_rom) &&
+             bus.detect_game_pak_save_type() == GamePakSaveType::sram32k,
+         "two SRAM aliases identify a single save protocol");
+  put_marker(fram_rom, 0xD0, "FLASH1M_V103");
+  expect(bus.load_game_pak_rom(fram_rom) && !bus.detect_game_pak_save_type(),
+         "FRAM plus Flash is ambiguous and must not select a backing");
   std::vector<std::uint8_t> flash_marker_rom = tiny_rom;
   put_marker(flash_marker_rom, 0xC0, "FLASH1M_V");
   expect(bus.load_game_pak_rom(flash_marker_rom), "Flash marker ROM reloads");
@@ -893,10 +905,13 @@ int main() {
     expect_read(*original, 0x08000000, 0x12, "input mutation cannot change ROM");
     auto copy = std::make_unique<MemoryBus>(*original);
     expect(copy->state_hash() == original->state_hash(), "bus copy preserves hash");
+    expect(copy->same_game_pak_rom(*original), "shared ROM comparison");
     expect(original->load_game_pak_rom({0xAA, 0xBB, 0xCC, 0xDD}),
            "replace original cartridge");
     expect_read32(*copy, 0x08000000, 0x78563412, "copy retains original cartridge");
+    expect(!copy->same_game_pak_rom(*original), "same length is not cartridge identity");
     original->clear_game_pak_rom();
+    expect(!original->same_game_pak_rom(*original), "two unloaded buses are not a cartridge");
     original.reset();
     expect_read16(*copy, 0x0A000000, 0x3412, "copy outlives cleared original");
     auto assigned = std::make_unique<MemoryBus>();
@@ -909,6 +924,7 @@ int main() {
     auto state = std::make_unique<MemoryBus::State>(assigned->save_state());
     auto restored = std::make_unique<MemoryBus>();
     expect(restored->load_state(*state), "restore value cartridge state");
+    expect(restored->same_game_pak_rom(*assigned), "equal cartridges with distinct storage");
     state->game_pak_rom[0] = 0xEE;
     expect_read(*restored, 0x08000000, 0x12, "restored ROM owns state bytes");
     expect_read(*assigned, 0x08000000, 0x12, "state mutation cannot change source");

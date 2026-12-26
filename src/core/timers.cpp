@@ -8,6 +8,7 @@
 namespace gba::core {
 namespace {
 
+constexpr std::array<unsigned, 4> kPrescalerShifts{0, 6, 8, 10};
 constexpr std::uint16_t kPrescalerMask = 0x0003;
 constexpr std::uint16_t kCountUpFlag = 0x0004;
 constexpr std::uint16_t kIrqFlag = 0x0040;
@@ -20,17 +21,7 @@ constexpr std::uint16_t kControlMask = kPrescalerMask | kCountUpFlag | kIrqFlag 
 }
 
 [[nodiscard]] constexpr std::uint16_t divisor_for_control(std::uint16_t control) {
-  switch (control & kPrescalerMask) {
-    case 0:
-      return 1;
-    case 1:
-      return 64;
-    case 2:
-      return 256;
-    case 3:
-      return 1024;
-  }
-  return 1;
+  return static_cast<std::uint16_t>(1U << kPrescalerShifts[control & kPrescalerMask]);
 }
 
 }  // namespace
@@ -125,17 +116,25 @@ Timers::TickResult Timers::tick(std::uint32_t cycles,
       continue;
     }
 
-    const std::uint16_t divisor = prescaler_divisor(index);
+    // All prescalers are powers of two. Align the first tick to the
+    // absolute clock, including deferred enables, without integer division
+    // on every CPU access. Keep the overflow path for the exact IRQ cycle.
+    const unsigned shift = kPrescalerShifts[timer.control & kPrescalerMask];
+    const std::uint64_t divisor = 1ULL << shift;
     const std::uint64_t first_active_cycle =
         start_cycle + static_cast<std::uint64_t>(skipped_cycles) + 1U;
     const std::uint64_t first_tick_cycle =
-        ((first_active_cycle + divisor - 1U) / divisor) * divisor;
+        (first_active_cycle + divisor - 1U) & ~(divisor - 1U);
     if (first_tick_cycle > end_cycle) {
       continue;
     }
 
     const std::uint64_t ticks =
-        ((end_cycle - first_tick_cycle) / divisor) + 1U;
+        ((end_cycle - first_tick_cycle) >> shift) + 1U;
+    if (ticks < 0x10000U - timer.counter) {
+      timer.counter = static_cast<std::uint16_t>(timer.counter + ticks);
+      continue;
+    }
     increment_timer(index, ticks, interrupts, result, first_tick_cycle,
                     divisor);
   }
