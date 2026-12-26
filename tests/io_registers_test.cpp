@@ -172,6 +172,21 @@ int main() {
   expect_memory_read32(memory, 0x03000010, 0xAABBCCDD, "IO-programmed DMA copied data");
   expect(interrupts.requested(InterruptSource::dma0), "IO-programmed DMA requested IRQ");
 
+  for (std::uint32_t offset = 0; offset < 16; offset += 4) {
+    const std::uint32_t address = 0x04000090U + offset;
+    const std::uint32_t pattern = 0xAB890123U + offset;
+    expect(io.write32(address, pattern), "word store fills both Wave RAM halfwords");
+    expect_read32(io, address, pattern, "Wave RAM word reads back in little-endian order");
+    expect(apu.wave_ram_playing(offset / 2U) == 0 &&
+               apu.wave_ram_playing(offset / 2U + 1U) == 0,
+           "Wave RAM word does not overwrite the playing bank");
+  }
+  expect(!io.write32(0x0400008CU, 0xFFFFFFFFU), "unused word before Wave RAM stays unmapped");
+  expect(io.write32(IoRegisters::kSoundcntL, 0x0304FF77U), "preload mixer before master enable");
+  expect_read32(io, IoRegisters::kSoundcntL, 0x03040000U,
+                "only Direct Sound control accepts the pre-enable word");
+  expect(io.write32(IoRegisters::kSoundbias, 0xFFFFFFFFU), "preload PWM control");
+  expect_read16(io, IoRegisters::kSoundbias, 0xC3FE, "SOUNDBIAS masks unused bits before enable");
   expect(io.write16(IoRegisters::kSoundcntX, 0x0080), "SOUNDCNT_X write enables APU");
   expect(apu.master_enabled(), "APU master enable routed");
   expect_read16(io, IoRegisters::kKeyinput, 0x03FF, "KEYINPUT starts all released");
@@ -188,7 +203,7 @@ int main() {
   expect(io.write16(IoRegisters::kSoundcntH, 0x0300), "SOUNDCNT_H write routes");
   expect_read16(io, IoRegisters::kSoundcntH, 0x0300, "SOUNDCNT_H read routes");
   expect(io.write16(IoRegisters::kSoundbias, 0x02FF), "SOUNDBIAS write routes");
-  expect_read16(io, IoRegisters::kSoundbias, 0x02FF, "SOUNDBIAS read routes");
+  expect_read16(io, IoRegisters::kSoundbias, 0x02FE, "SOUNDBIAS low bit is unused");
   expect(io.write16(0x04000120, 0xFFFF), "SIODATA32_L write routes");
   expect_read16(io, 0x04000120, 0, "SIODATA32_L idle normal-8 read is zero");
   expect(io.write16(0x04000122, 0xFFFF), "SIODATA32_H write routes");

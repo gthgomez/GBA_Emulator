@@ -251,6 +251,9 @@ constexpr std::uint32_t kSioFastClockCyclesPerBit = 8U;
 
   std::size_t index = 0;
   std::uint32_t offset = 0;
+  if (wave_ram_index(address, index)) {
+    return true;
+  }
   if (timer_index(address, index, offset)) {
     return offset == 0 || offset == 2;
   }

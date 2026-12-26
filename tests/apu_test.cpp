@@ -28,8 +28,12 @@ int main() {
   apu.write_wave_ram(0, 0xBEEF);
   apu.write_fifo(DirectSoundChannel::b, 0x11223344);
   expect(apu.soundcnt_l() == 0, "disabled APU ignores SOUNDCNT_L writes");
-  expect(apu.soundcnt_h() == 0, "disabled APU ignores SOUNDCNT_H writes");
-  expect(apu.soundbias() == 0x0200, "disabled APU ignores SOUNDBIAS writes");
+  expect(apu.soundcnt_h() == 0x770F, "disabled APU stores masked SOUNDCNT_H");
+  expect(apu.soundbias() == 0xC3FE, "disabled APU stores masked SOUNDBIAS");
+  expect(!apu.direct_sound_enabled(DirectSoundChannel::b) &&
+             !apu.direct_sound_uses_timer(DirectSoundChannel::b, 1) &&
+             !apu.timer_overflow(1).fifo_b.produced,
+         "preconfigured routes cannot consume samples while master sound is off");
   expect(apu.wave_ram(0) == 0xBEEF,
          "wave RAM writes land while disabled (DMA preloads must survive)");
   expect(apu.fifo_size(DirectSoundChannel::b) == 4,
@@ -38,6 +42,9 @@ int main() {
   apu.write_soundcnt_x(0x0080);
   expect(apu.master_enabled(), "SOUNDCNT_X bit 7 enables master sound");
   expect(apu.soundcnt_x() == 0x0080, "SOUNDCNT_X exposes master enable");
+  expect(apu.direct_sound_uses_timer(DirectSoundChannel::b, 1) &&
+             apu.soundbias() == 0xC3FE,
+         "master enable activates the preconfigured timer and preserves bias");
 
   apu.write_soundcnt_h(0x8800);
   expect(apu.fifo_size(DirectSoundChannel::b) == 0,
@@ -46,7 +53,7 @@ int main() {
   apu.write_soundcnt_l(0xFFFF);
   expect(apu.soundcnt_l() == 0xFF77, "SOUNDCNT_L masks writable bits");
   apu.write_soundbias(0xFFFF);
-  expect(apu.soundbias() == 0xC3FF, "SOUNDBIAS masks reserved bits 10 through 13");
+  expect(apu.soundbias() == 0xC3FE, "SOUNDBIAS masks bit 0 and bits 10 through 13");
   for (std::uint16_t mode = 0; mode < 4; ++mode) {
     const auto bias = static_cast<std::uint16_t>((mode << 14U) | 0x0200U);
     apu.write_soundbias(bias);
@@ -348,14 +355,29 @@ int main() {
   corrupt.wave_channel.volume_shift = 5;
   reject(corrupt);
 
+  apu.write_soundcnt_h(0x0304);
+  apu.write_soundbias(0x8201);
   apu.write_soundcnt_x(0);
   expect(!apu.master_enabled(), "clearing SOUNDCNT_X bit 7 disables master sound");
   expect(apu.soundcnt_l() == 0, "master disable clears SOUNDCNT_L");
-  expect(apu.soundcnt_h() == 0, "master disable clears SOUNDCNT_H");
+  expect(apu.soundcnt_h() == 0x0304 && apu.soundbias() == 0x8200,
+         "master disable preserves Direct Sound and bias controls");
   expect(apu.fifo_size(DirectSoundChannel::a) == 0, "master disable clears FIFO A");
   expect(apu.wave_ram(2) == 0xBEEF, "master disable preserves wave RAM in this seed");
   expect(!apu.tick(Apu::kCpuCyclesPerFrameSequencerStep).has_value(),
          "disabled APU does not tick frame sequencer");
+  apu.write_fifo(DirectSoundChannel::a, 0x00000040);
+  apu.write_soundcnt_x(0x0080);
+  expect(apu.timer_overflow(0).fifo_a.produced, "retained routing resumes on master enable");
+  (void)apu.tick(Apu::kCpuCyclesPerAudioSample);
+  expect(apu.last_mixed_sample().left == 16384 && apu.last_mixed_sample().right == 16384,
+         "a sample reaches both retained Direct Sound routes after re-enable");
+
+  auto legacy = apu.save_state();
+  legacy.soundbias = 0xC3FF;
+  expect(apu.load_state(legacy) && apu.soundbias() == 0xC3FE &&
+             apu.save_state().soundbias == legacy.soundbias,
+         "older snapshots keep their serialized bias but expose only readable bits");
 
   std::cout << "apu_test: PASS\n";
   return 0;

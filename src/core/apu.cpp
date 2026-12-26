@@ -16,8 +16,8 @@ constexpr std::uint16_t kFifoBReset = 0x8000;
 constexpr std::uint16_t kSoundCntHStoredMask =
     static_cast<std::uint16_t>(kSoundCntHMask & ~kFifoAReset & ~kFifoBReset);
 constexpr std::uint16_t kMasterEnable = 0x0080;
-// GBATEK SOUNDBIAS: bias bits 0-9 and both PWM resolution bits 14-15.
-constexpr std::uint16_t kSoundBiasMask = 0xC3FF;
+// GBATEK 4000088h: bits 1-9 set the bias, bits 14-15 set PWM resolution.
+constexpr std::uint16_t kSoundBiasMask = 0xC3FE;
 // Provenance (UNVERIFIED-vs-hardware): the 128 amplitude ratio between PSG
 // full-scale and Direct Sound full-scale keeps legacy output levels stable;
 // exact hardware PWM scaling was never measured against a real unit.
@@ -92,9 +92,8 @@ void Apu::write_soundcnt_l(std::uint16_t value) {
 }
 
 void Apu::write_soundcnt_h(std::uint16_t value) {
-  if (!master_enabled()) {
-    return;
-  }
+  // GBATEK 4000084h: the master switch gates PSG registers through
+  // 4000081h. SOUNDCNT_H and SOUNDBIAS remain readable and writable.
   if ((value & kFifoAReset) != 0) {
     clear_fifo(DirectSoundChannel::a);
   }
@@ -114,9 +113,6 @@ void Apu::write_soundcnt_x(std::uint16_t value) {
 }
 
 void Apu::write_soundbias(std::uint16_t value) {
-  if (!master_enabled()) {
-    return;
-  }
   soundbias_ = static_cast<std::uint16_t>(value & kSoundBiasMask);
 }
 
@@ -397,7 +393,8 @@ std::uint16_t Apu::soundcnt_x() const {
 }
 
 std::uint16_t Apu::soundbias() const {
-  return soundbias_;
+  // Older snapshots could store bit 0. Keep their hash intact on restore.
+  return static_cast<std::uint16_t>(soundbias_ & kSoundBiasMask);
 }
 
 std::uint16_t Apu::wave_ram(std::size_t index) const {
@@ -468,7 +465,7 @@ bool Apu::direct_sound_uses_timer(DirectSoundChannel channel, std::uint8_t timer
 bool Apu::direct_sound_enabled(DirectSoundChannel channel) const {
   const std::uint16_t enable_mask =
       channel == DirectSoundChannel::a ? 0x0300U : 0x3000U;
-  return (soundcnt_h_ & enable_mask) != 0;
+  return master_enabled() && (soundcnt_h_ & enable_mask) != 0;
 }
 
 bool Apu::psg_channel_enabled(std::uint8_t channel) const {
@@ -720,11 +717,9 @@ void Apu::advance_psg_generators() {
   }
 }
 
-// Hardware preserves wave RAM across NR52 master-disable; only registers,
-// FIFOs, counters, and channel state reset here.
+// NR52 master-disable preserves wave RAM, SOUNDCNT_H and SOUNDBIAS.
 void Apu::clear_sound_circuit() {
   soundcnt_l_ = 0;
-  soundcnt_h_ = 0;
   soundcnt_x_status_ = 0;
   frame_step_count_ = 0;
   audio_sample_count_ = 0;
