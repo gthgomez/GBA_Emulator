@@ -211,6 +211,13 @@ enum class HleSwiProfileKind : std::uint8_t {
   if (byte_length == 0) {
     return true;
   }
+  // A high, unmapped source can pass the BIOS region mask below. A real
+  // BIOS load would see its own pipeline on the open bus. HLE has no such
+  // pipeline, so use the no-transfer return instead of aborting the frame
+  // or wrapping the pointer into cartridge data. This is an approximation.
+  if (source >= 0x10000000U) {
+    return false;
+  }
   const std::uint32_t end = source + byte_length;
   return (source & kSourceRegionMask) != 0 && (end & kSourceRegionMask) != 0;
 }

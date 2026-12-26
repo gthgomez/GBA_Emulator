@@ -734,6 +734,46 @@ int main() {
   expect(cpufastset_bios_hle->memory().read32(0x02000000U).value_or(0) == 0x5AA5C33CU,
          "SWI-HLE CpuFastSet BIOS source guard leaves the destination untouched");
 
+  // Keep the low 28 bits identical. An unmapped source must not alias a
+  // real cartridge address, and a real source must still transfer exactly.
+  for (const auto service : {0x0BU, 0x0CU}) {
+    for (const auto mode : {0U, 1U << 24U, 1U << 26U, (1U << 26U) | (1U << 24U)}) {
+      auto machine = std::make_unique<CoreSession>();
+      machine->bios().set_mode(BiosExecutionMode::hle);
+      std::vector<std::uint8_t> rom(256);
+      rom[0] = rom[2] = static_cast<std::uint8_t>(service);
+      rom[1] = rom[3] = 0xDF;
+      constexpr std::uint32_t dest = 0x02000100U;
+      auto& bus = machine->memory();
+      for (unsigned i = 0; i < 32; ++i) {
+        rom[0x40 + i] = static_cast<std::uint8_t>(i + 1);
+        expect(bus.write8(dest + i, 0xA5), "seed copy destination");
+      }
+      expect(bus.write8(dest - 1, 0xCC) && bus.write8(dest + 32, 0xDD), "seed copy edges");
+      expect(bus.load_game_pak_rom(rom) && !bus.read32(0x18000040U), "unmapped source stays unmapped");
+      auto& cpu = machine->cpu();
+      expect(cpu.set_cpsr(0x30), "enter Thumb mode for high-source copy");
+      cpu.set_register(Arm7tdmi::kPc, kProgramBase);
+      const unsigned width = service == 0x0CU || (mode & (1U << 26U)) ? 4U : 2U;
+      for (const auto src : {0x18000040U, 0x08000040U}) {
+        cpu.set_register(0, src);
+        cpu.set_register(1, dest);
+        cpu.set_register(2, mode | (32 / width));
+        const auto before = cpu.register_value(Arm7tdmi::kPc);
+        const auto result = machine->step();
+        expect(result.step && result.step->cpu_step.status == ExecuteStatus::executed &&
+                   cpu.register_value(Arm7tdmi::kPc) == before + 2,
+               "copy service returns and advances past the SWI");
+        for (unsigned i = 0; i < 32; ++i) {
+          const auto donor = (mode & (1U << 24U)) ? i % width : i;
+          expect(bus.read8(dest + i) == (src == 0x18000040U ? 0xA5U : donor + 1),
+                 "only a mapped donor changes destination bytes");
+        }
+        expect(bus.read8(dest - 1) == 0xCC && bus.read8(dest + 32) == 0xDD, "copy edges intact");
+      }
+    }
+  }
+
   auto lz77_literal_hle = std::make_unique<CoreSession>();
   lz77_literal_hle->bios().set_mode(BiosExecutionMode::hle);
   std::vector<std::uint8_t> lz77_literal_rom(256);
