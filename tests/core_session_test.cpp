@@ -785,6 +785,24 @@ int main() {
   expect(!keypad_irq_session->set_input_mask(0xFC00),
          "session facade rejects impossible button masks");
 
+  // Frequency and length are write-only. A byte store to the adjacent lane
+  // must neither erase the low frequency latch nor reload the length counter.
+  auto tones = std::make_unique<CoreSession>();
+  auto& bus = tones->memory();
+  expect(bus.write8(0x04000084, 0x80) && bus.write8(0x04000068, 0xBE) &&
+             bus.write8(0x04000069, 0xC0) && bus.write8(0x0400006C, 0x65) &&
+             bus.write8(0x0400006D, 0xC7),
+         "program channel 2 through individual CPU byte stores");
+  auto& apu = tones->apu();
+  expect(bus.read16(0x04000068) == 0xC080 && bus.read16(0x0400006C) == 0x4000 &&
+             apu.save_state().psg.cycles_until_edge[1] == 16U * (2048 - 0x765),
+         "read masks hide the low frequency byte without losing the divider");
+  (void)apu.tick(65536);
+  expect(bus.write8(0x04000069, 0xE0) && apu.save_state().psg.length[1] == 1,
+         "envelope byte preserves the running length");
+  (void)apu.tick(65536);
+  expect(!apu.psg_channel_enabled(1), "channel expires on its second length clock");
+
   std::cout << "core_session_test: PASS\n";
   return 0;
 }

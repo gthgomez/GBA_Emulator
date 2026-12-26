@@ -5,6 +5,7 @@
 #include "gba/core/ppu_renderer.hpp"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <vector>
@@ -13,6 +14,7 @@
 #define GBA_ANDROID_RUNTIME_HAS_RTC_SEED 1
 // This engine understands 6-bit EEPROM commands in erased-tail 8 KiB images.
 #define GBA_ANDROID_RUNTIME_HAS_NARROW_EEPROM 1
+#define GBA_ANDROID_RUNTIME_HAS_ROM_COMPARISON 1
 
 namespace gba::core {
 
@@ -103,14 +105,23 @@ class AndroidRuntime {
   [[nodiscard]] const std::vector<ApuMixedSample>& last_audio_batch() const;
 
  private:
+  struct Raster {
+    PpuRenderer renderer;
+    std::uint16_t next_scanline = 0;
+    std::uint16_t supported_scanlines = 0;
+
+    [[nodiscard]] bool ready() const { return next_scanline == PpuRenderer::kScreenHeight; }
+    void reset() { next_scanline = supported_scanlines = 0; }
+  };
+
   CoreSession session_;
   PpuRenderer renderer_;
-  PpuRenderer accumulating_renderer_;
+  // Two scratch surfaces allocated together at construction. Keep the large
+  // pixel arrays off the caller's stack and never allocate inside a scanline.
+  std::vector<Raster> rasters_;
+  std::size_t current_raster_ = 0;
   std::uint64_t presentation_generation_ = 0;
   std::uint64_t presentation_cycles_ = 0;
-  std::uint16_t next_scanline_ = 0;
-  std::uint16_t supported_scanlines_ = 0;
-  bool raster_ready_ = false;
   void capture_scanline(std::uint16_t scanline);
   PpuRenderControl render_control_;
   std::vector<ApuMixedSample> last_audio_batch_;

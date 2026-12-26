@@ -21,8 +21,12 @@ bool io_write32(void* context, std::uint32_t address, std::uint32_t value) {
   return static_cast<IoRegisters*>(context)->write32(address, value);
 }
 
+bool io_write8(void* context, std::uint32_t address, std::uint8_t value) {
+  return static_cast<IoRegisters*>(context)->write_psg_byte(address, value);
+}
+
 MemoryBusIoCallbacks io_callbacks(IoRegisters& io) {
-  return {&io, io_read16, io_read32, io_write16, io_write32};
+  return {&io, io_read16, io_read32, io_write16, io_write32, io_write8};
 }
 
 }  // namespace

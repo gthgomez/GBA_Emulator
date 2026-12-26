@@ -7,9 +7,141 @@
 
 #include "test_helpers.hpp"
 
+namespace {
+using gba::core::Apu;
+
+void guest_tone_timing() {
+  Apu pulse;
+  pulse.write_soundcnt_x(0x80);
+  pulse.write_soundcnt_l(0x0207);
+  pulse.write_psg(4, 0xF0BF);  // Channel 2, 50% duty, one length clock.
+  pulse.write_psg(6, 0xC780);
+  // At 131072 / (2048 - 1920) Hz, a duty step takes 2048 CPU cycles.
+  (void)pulse.tick(512);
+  const auto quarter = pulse.last_mixed_sample();
+  pulse.write_soundcnt_h(1);
+  (void)pulse.tick(512);
+  const auto half = pulse.last_mixed_sample();
+  pulse.write_soundcnt_h(2);
+  (void)pulse.tick(512);
+  const auto full = pulse.last_mixed_sample();
+  expect(quarter.left == 0 && quarter.right > 0 && half.right == quarter.right * 2 &&
+             full.right == quarter.right * 4, "PSG ratio and right-only routing apply");
+  (void)pulse.tick(8192 - 1536);
+  expect(pulse.last_mixed_sample().right == -full.right, "50% pulse changes at half period");
+  (void)pulse.tick(65535 - 8192);
+  expect(pulse.psg_channel_enabled(1), "length holds until the 256 Hz edge");
+  (void)pulse.tick(1);
+  expect(pulse.soundcnt_x() == 0x80 && pulse.last_mixed_sample().right == 0,
+         "expired length removes output and channel status");
+
+  Apu sweep;
+  sweep.write_soundcnt_x(0x80);
+  sweep.write_psg(0, 0x11);
+  sweep.write_psg(1, 0xF080);
+  sweep.write_psg(2, 0x8600);
+  expect(!sweep.psg_channel_enabled(0), "initial positive sweep overflow stops the pulse");
+  sweep.write_psg(2, 0x8400);
+  expect(sweep.psg_channel_enabled(0), "a valid retrigger starts the pulse");
+  (void)sweep.tick(65536);
+  expect(!sweep.psg_channel_enabled(0) && sweep.save_state().psg.sweep_shadow == 1536,
+         "second overflow check follows the first positive sweep update");
+  sweep.write_psg(0, 0x19);
+  sweep.write_psg(2, 0x8400);
+  (void)sweep.tick(131072);
+  expect(sweep.save_state().psg.sweep_shadow == 512, "negative sweep halves the shadow");
+  sweep.write_psg(0, 0x11);
+  expect(!sweep.psg_channel_enabled(0), "changing direction after a subtraction stops sweep");
+}
+
+void guest_wave_and_noise() {
+  Apu wave;
+  wave.write_soundcnt_x(0x80);
+  wave.write_soundcnt_l(0x4400);
+  wave.write_soundcnt_h(2);
+  wave.write_wave_ram(0, 0xAB89);  // Bank 1.
+  wave.write_psg(8, 0x0040);
+  wave.write_wave_ram(0, 0);      // Bank 0.
+  wave.write_psg(8, 0x00A0);
+  wave.write_psg(9, 0x8000);     // Force 75% even when normal volume is mute.
+  wave.write_psg(10, 0x8780);    // One nibble per 1024 CPU cycles.
+  (void)wave.tick(512);
+  expect(wave.last_mixed_sample().left == 720 && wave.wave_ram(0) == 0xAB89,
+         "guest wave starts on the selected bank and CPU sees the opposite one");
+  (void)wave.tick(32 * 1024 - 512);
+  expect(wave.last_mixed_sample().left == -48, "64-digit mode enters the second bank");
+  (void)wave.tick(1024);
+  expect(wave.last_mixed_sample().right == -144, "second nibble follows the high nibble");
+  (void)wave.tick(31 * 1024);
+  expect(wave.last_mixed_sample().left == 720, "64-digit playback wraps to its first bank");
+  wave.write_psg(8, 0);
+  expect(!wave.psg_channel_enabled(2), "NR30 clears wave status immediately");
+  wave.set_wave_bank_select(true);
+  wave.configure_wave_channel(1, 128);
+  (void)wave.tick(96 * Apu::kCpuCyclesPerAudioSample);
+  expect(!wave.save_state().psg.active() && wave.load_state(wave.save_state()),
+         "direct configuration releases guest dividers for long wave periods");
+  wave.write_psg(9, 0x2000);
+  expect(wave.read_psg(8) == 0x40 && wave.load_state(wave.save_state()),
+         "switching back to guest latches preserves the selected bank");
+
+  Apu noise;
+  noise.write_soundcnt_x(0x80);
+  noise.write_psg(12, 0xF000);
+  noise.write_psg(14, 0x8008);
+  (void)noise.tick(31);
+  expect(noise.save_state().noise_channel.lfsr == 0x7FFF, "noise waits for divisor zero's edge");
+  (void)noise.tick(1);
+  expect(noise.save_state().noise_channel.lfsr == 0x3FBF, "7-bit feedback reaches bit six");
+  noise.write_psg(14, 0x8021);
+  (void)noise.tick(256);
+  expect(noise.save_state().noise_channel.lfsr == 0x3FFF, "15-bit noise uses shifted divisor");
+}
+
+void guest_batching_and_restore() {
+  Apu batch;
+  batch.write_soundcnt_x(0x80);
+  batch.write_soundcnt_l(0xFF77);
+  batch.write_psg(4, 0xC180);
+  batch.write_psg(6, 0x87EF);  // 272 CPU cycles per step, fractional in mixer samples.
+  batch.write_psg(12, 0x2900);
+  batch.write_psg(14, 0x8008);
+  (void)batch.tick(207);
+  const auto snapshot = batch.save_state();
+  Apu split;
+  expect(split.load_state(snapshot), "mid-divider snapshot restores");
+  constexpr auto duration = 7 * Apu::kCpuCyclesPerFrameSequencerStep;
+  (void)batch.tick(duration);
+  for (unsigned i = 0; i < duration / 137U; ++i) (void)split.tick(137);
+  (void)split.tick(duration % 137U);
+  expect(split.state_hash() == batch.state_hash(), "scheduler batching preserves PCM and phase");
+  const auto mixed = batch.save_state();
+  expect(mixed.square_channels[1].volume == 11 && mixed.noise_channel.volume == 3,
+         "64 Hz envelope tick updates decreasing and increasing volumes");
+  const auto before = batch.state_hash();
+  auto invalid = snapshot;
+  invalid.psg.cycles_until_edge[1] = 0;
+  expect(!batch.load_state(invalid), "active guest divider cannot be zero");
+  invalid = snapshot;
+  invalid.psg.registers[5] = 1;
+  expect(!batch.load_state(invalid), "unmapped register cannot carry state");
+  invalid = snapshot;
+  invalid.psg.length[3] = 65;
+  expect(!batch.load_state(invalid), "out-of-range length rejected");
+  invalid = snapshot;
+  invalid.audio_cycle_remainder = 512;
+  expect(!batch.load_state(invalid) && before == batch.state_hash(),
+         "rejected snapshots never alter the running mixer");
+}
+}  // namespace
+
 int main() {
   using gba::core::Apu;
   using gba::core::DirectSoundChannel;
+
+  guest_tone_timing();
+  guest_wave_and_noise();
+  guest_batching_and_restore();
 
   Apu apu;
   expect(!apu.master_enabled(), "APU master starts disabled");

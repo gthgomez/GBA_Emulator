@@ -954,6 +954,10 @@ bool MemoryBus::write8(std::uint32_t address, std::uint8_t value) {
     return has_game_pak_rom();
   }
   if (info.region == Region::io && io_callbacks_.write16 != nullptr) {
+    if (io_callbacks_.write8 != nullptr &&
+        io_callbacks_.write8(io_callbacks_.context, address, value)) {
+      return true;
+    }
     // Byte stores to IO must preserve the sibling byte of the addressed
     // halfword register. Read the current halfword back through the IO
     // facade and merge the stored value into the addressed lane (low byte

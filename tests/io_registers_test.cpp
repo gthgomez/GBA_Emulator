@@ -263,6 +263,20 @@ int main() {
   expect(io.write32(IoRegisters::kFifoB, 0x08070605), "FIFO B word write routes");
   expect(apu.fifo_size(DirectSoundChannel::b) == 4, "FIFO B received four samples");
 
+  expect_read32(io, 0x04000060, 0, "uninitialized PSG registers read zero");
+  expect(io.write32(0x04000060, 0xF0BF002AU), "word store programs sweep and envelope");
+  expect_read32(io, 0x04000060, 0xF080002AU,
+                "PSG masks hide length and preserve actual sweep and envelope fields");
+  expect(io.write32(0x04000064, 0xFFFF8100U), "trigger ignores unused upper halfword");
+  expect_read32(io, 0x04000064, 0, "frequency and trigger are write-only");
+  expect_read16(io, IoRegisters::kSoundcntX, 0x0081, "trigger starts the channel");
+  expect(io.write16(0x04000062, 0), "disable channel DAC");
+  expect_read16(io, IoRegisters::kSoundcntX, 0x0080, "DAC disable stops the channel");
+  expect(io.write16(IoRegisters::kSoundcntX, 0) && io.write32(0x04000060, 0xFFFFFFFFU),
+         "master disable accepts and ignores guest PSG writes");
+  expect_read32(io, 0x04000060, 0, "master disable resets PSG registers");
+  expect(!apu.save_state().psg.active(), "unused extension disappears on power-down");
+
   std::cout << "io_registers_test: PASS\n";
   return 0;
 }

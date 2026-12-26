@@ -150,7 +150,7 @@ int main() {
   expect(session->step().step.has_value(), "inner dispatch");
 
   const auto encoded = SaveStateCodec::encode(*session);
-  expect(encoded[4] == SaveStateCodec::kVersion, "nested IRQ uses the current snapshot format");
+  expect(encoded[4] == SaveStateCodec::kBaseVersion, "nested IRQ retains the v13 snapshot layout");
   // The outer registers precede two flags, the work count and the window latch.
   for (std::size_t byte = 0; byte < 52; ++byte) {
     expect_corruption_rejected(encoded, encoded.size() - 59 + byte);

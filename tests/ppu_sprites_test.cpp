@@ -236,6 +236,31 @@ int main() {
   expect_pixel(PpuSpriteFetcher::fetch_sprite_pixel(memory, *mirrored_obj, 3, 8, true),
                4, 0x7C00, "mirrored tile upper byte high nibble fetches color");
 
+  // In 2D, a sprite crossing the right edge wraps within its tile row.
+  // Distinguish the wrapped column, the following row and the linear 1D tile.
+  expect(write_obj_vram_byte(memory, 0x06010000, 1), "seed OBJ tile 0");
+  expect(write_obj_vram_byte(memory, 0x06010000 + 33U * 32U, 3), "seed OBJ tile 33");
+  expect(write_obj_vram_byte(memory, 0x06010000 + 992U * 32U, 4), "seed OBJ tile 992");
+  expect(memory.write16(0x07000044, 31), "place 16x16 sprite in last column");
+  const auto edge = PpuSpriteFetcher::read_sprite(memory, 8).value();
+  expect_pixel(PpuSpriteFetcher::fetch_sprite_pixel(memory, edge, 8, 0, false),
+               1, 0x001F, "4bpp 2D wraps horizontally from tile 31 to 0");
+  expect_pixel(PpuSpriteFetcher::fetch_sprite_pixel(memory, edge, 8, 8, false),
+               2, 0x03E0, "2D row advance is independent of column wrap");
+  expect_pixel(PpuSpriteFetcher::fetch_sprite_pixel(memory, edge, 8, 0, true),
+               2, 0x03E0, "4bpp 1D continues from tile 31 to 32");
+  expect_pixel(PpuSpriteFetcher::fetch_sprite_pixel(memory, *mirrored_obj, 8, 0, false),
+               4, 0x7C00, "last OBJ row wraps to its own first column");
+  expect_pixel(PpuSpriteFetcher::fetch_sprite_pixel(memory, *mirrored_obj, 8, 8, false),
+               1, 0x001F, "2D wraps both axes at the lower right corner");
+
+  expect(memory.write16(0x07000040, 0x2000), "switch edge sprite to 8bpp");
+  const auto edge8 = PpuSpriteFetcher::read_sprite(memory, 8).value();
+  expect_pixel(PpuSpriteFetcher::fetch_sprite_pixel(memory, edge8, 8, 0, false),
+               1, 0x001F, "8bpp 2D aligns to tile 30 and wraps to 0");
+  expect_pixel(PpuSpriteFetcher::fetch_sprite_pixel(memory, edge8, 8, 0, true),
+               3, 0x7FFF, "8bpp 1D preserves odd base and crosses to tile 33");
+
   std::cout << "ppu_sprites_test: PASS\n";
   return 0;
 }

@@ -158,10 +158,13 @@ std::optional<SpritePixel> PpuSpriteFetcher::fetch_sprite_pixel(
   const std::uint8_t in_tile_x = static_cast<std::uint8_t>(pixel_x % 8U);
   const std::uint8_t in_tile_y = static_cast<std::uint8_t>(pixel_y % 8U);
   const auto base_tile = bpp8 && !character_mapping_1d ? sprite.tile_id & ~1U : sprite.tile_id;
-  const std::uint16_t tile_number = static_cast<std::uint16_t>(
-      base_tile +
-      tile_y * obj_tile_row_stride(sprite, bpp8, character_mapping_1d) +
-      tile_x * (bpp8 ? 2U : 1U));
+  const auto row_base = base_tile +
+      tile_y * obj_tile_row_stride(sprite, bpp8, character_mapping_1d);
+  const auto linear_tile = row_base + tile_x * (bpp8 ? 2U : 1U);
+  // In 2D, the five column bits wrap without carrying into the tile row.
+  constexpr unsigned column_mask = 31U;
+  const auto tile_number = character_mapping_1d
+      ? linear_tile : (row_base & ~column_mask) | (linear_tile & column_mask);
   const std::uint32_t tile_address =
       kObjTileBase + static_cast<std::uint32_t>(tile_number) * 32U;
   const std::uint32_t pixel_address =
