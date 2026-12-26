@@ -80,4 +80,31 @@ if (!$badRejected) {
   throw "core_performance_regression_gate_test: bad benchmark fixture was accepted"
 }
 
+# Hosted runner speed varies. Only a valid slow sample is advisory.
+& $checkScript -AdvisoryTiming -BenchmarkOutputPath $badOutput -ReportPath $badReport | Out-Null
+Assert-NativeExitCode -Step "advisory slow fixture"
+$lines = @(Get-Content -LiteralPath $badOutput)
+foreach ($failure in @("checksum", "operations", "duplicate", "missing", "timing")) {
+  $changed = @($lines)
+  $fields = $lines[2].Split(',')
+  switch ($failure) {
+    "checksum"   { $fields[5] = "0" }
+    "operations" { $fields[1] = "0" }
+    "timing"     { $fields[4] = "NaN" }
+    "duplicate"  { $changed = @($lines[2]) + $lines }
+    "missing"    { $changed[2] = "absent" }
+  }
+  if ($failure -notin @("duplicate", "missing")) { $changed[2] = $fields -join "," }
+  $fixture = Join-Path $testDir "$failure.txt"
+  Set-Content -LiteralPath $fixture -Value $changed
+  $rejected = $false
+  try {
+    & $checkScript -AdvisoryTiming -BenchmarkOutputPath $fixture -ReportPath $badReport | Out-Null
+  } catch {
+    if ($_.Exception.Message -ne "core_performance_regression: FAIL") { throw }
+    $rejected = $true
+  }
+  if (!$rejected) { throw "advisory mode accepted $failure" }
+}
+
 "core_performance_regression_gate_test: PASS"

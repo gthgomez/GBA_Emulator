@@ -2,7 +2,8 @@ param(
   [int]$Runs = 3,
   [string]$BaselinePath = "",
   [string]$BenchmarkOutputPath = "",
-  [string]$ReportPath = ""
+  [string]$ReportPath = "",
+  [switch]$AdvisoryTiming
 )
 
 # Single-writer assumption: the default report path (build\core_benchmark_regression_latest.json)
@@ -103,13 +104,18 @@ foreach ($expected in $baseline.rows) {
   $operationSamples = @()
 
   foreach ($runRows in $allRuns) {
-    $row = $runRows | Where-Object { $_.benchmark -eq $expected.benchmark } | Select-Object -First 1
-    if ($null -eq $row) {
-      $failures += "missing benchmark row '$($expected.benchmark)'"
+    $entries = @($runRows | Where-Object { $_.benchmark -ceq $expected.benchmark })
+    if ($entries.Count -ne 1) {
+      $failures += "expected one benchmark row '$($expected.benchmark)', found $($entries.Count)"
       continue
     }
 
-    $samples += [double]$row.ns_per_operation
+    $row = $entries[0]
+    $ns = [double]$row.ns_per_operation
+    if (![double]::IsFinite($ns) -or $ns -le 0) {
+      $failures += "invalid timing sample for '$($expected.benchmark)'"
+    }
+    $samples += $ns
     $checksumSamples += [string]$row.checksum
     $operationSamples += [UInt64]$row.operations
   }
@@ -124,17 +130,23 @@ foreach ($expected in $baseline.rows) {
   $maxNs = [double]$expected.max_ns_per_operation
   $status = "PASS"
 
-  if ($operationSamples | Where-Object { $_ -ne [UInt64]$expected.expected_operations }) {
+  if (@($operationSamples | Where-Object { $_ -ne [UInt64]$expected.expected_operations }).Count -gt 0) {
     $status = "FAIL"
     $failures += "row '$($expected.benchmark)' operations changed; expected $($expected.expected_operations)"
   }
-  if ($checksumSamples | Where-Object { $_ -ne [string]$expected.expected_checksum }) {
+  if (@($checksumSamples | Where-Object { $_ -cne [string]$expected.expected_checksum }).Count -gt 0) {
     $status = "FAIL"
     $failures += "row '$($expected.benchmark)' checksum changed; expected $($expected.expected_checksum)"
   }
   if ($medianNs -gt $maxNs) {
-    $status = "FAIL"
-    $failures += "row '$($expected.benchmark)' median ns/op $medianNs exceeds threshold $maxNs"
+    $message = "row '$($expected.benchmark)' median ns/op $medianNs exceeds threshold $maxNs"
+    if ($AdvisoryTiming) {
+      if ($status -eq "PASS") { $status = "SLOW" }
+      Write-Warning $message
+    } else {
+      $status = "FAIL"
+      $failures += $message
+    }
   }
 
   $summary += [PSCustomObject]@{
